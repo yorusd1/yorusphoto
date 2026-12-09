@@ -34,6 +34,15 @@ MAX_TARBALL = 600 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 
 
+def sha256_file(path: Path) -> str:
+    # hashlib.file_digest needs Python 3.11; macOS ships 3.9 with its command-line tools.
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
@@ -164,8 +173,7 @@ def main() -> None:
     for path in sorted(vendor.rglob("*")):
         require(not path.is_symlink(), "Native runtime contains a symbolic link.")
         if path.is_file():
-            with path.open("rb") as stream:
-                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            checksum = sha256_file(path)
             files.append({"path": path.relative_to(vendor).as_posix(), "bytes": path.stat().st_size,
                           "sha256": checksum})
     distribution = {

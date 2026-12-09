@@ -144,8 +144,11 @@ for row in manifest["files"]:
     assert not path.is_absolute() and ".." not in path.parts, "Unsafe runtime path"
     source = vendor.joinpath(*path.parts)
     assert not source.is_symlink() and source.is_file(), f"Missing runtime file {path}"
+    digest = hashlib.sha256()  # file_digest needs Python 3.11; macOS ships 3.9
     with source.open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"], f"Runtime file changed: {path}"
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    assert digest.hexdigest() == row["sha256"], f"Runtime file changed: {path}"
     target = runtime.joinpath(*path.parts)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)

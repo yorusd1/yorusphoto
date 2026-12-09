@@ -75,7 +75,8 @@ source.
 
 ## macOS portable
 
-On a Mac (Apple silicon) with Rust and the Xcode command-line tools, fetch the macOS runtime and
+On a Mac (Apple silicon) with Rust and the Xcode command-line tools (whose Python 3.9 runs the
+Codex fetch and the macOS packager), fetch the macOS runtime and
 package the app; `--platform darwin-arm64` writes `.toolchain/codex-latest/<version>-darwin-arm64`:
 
 ```sh
