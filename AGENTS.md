@@ -8,12 +8,13 @@ applies. On top of it:
   the app sets `i18n::set_brand("yorusphoto")` at startup and the translation layer shows the fork's
   name (text that names the upstream project on purpose contains "upstream" and is left alone). Crate
   names (`photocraft-*`), command ids, file formats (`.pcraft`) and other machine names stay as they are.
-  The Windows portable ships `yorusphoto.exe` and `yorusphoto-cli.exe`; settings live in the fork's own
+  The Windows portable ships `yorusphoto.exe` and `yorusphoto-cli.exe`, the macOS portable `yorusphoto.app`
+  (`packaging/macos/package-yorusphoto.sh`, built on a Mac); settings live in the fork's own
   `yorusphoto` folders, never PhotoCraft's. Don't brand the fork with ArtCraft or PhotoCraft marks.
 - **Fork code** lives in its own files so upstream merges stay small: `apps/photocraft/src/generation*`
   (Codex app-server client), `codex_update.rs`, `yorus_direct.rs` (provider APIs), `services/codex_history.rs`;
   `crates/ui-egui/src/{codex_ui*,yorus_ai_ui.rs,ai_sidebar.rs}`; `crates/engine/src/generative_cmds*.rs`
-  (`ai.*` placement commands), `crates/engine/src/flipbook_cmds.rs` (Layer › Flipbook); `packaging/windows/*yorusphoto*`, `scripts/yorusphoto/`, `docs/yorusphoto*.md`;
+  (`ai.*` placement commands), `crates/engine/src/flipbook_cmds.rs` (Layer › Flipbook); `packaging/{windows,macos}/*yorusphoto*`, `scripts/yorusphoto/`, `docs/yorusphoto*.md`;
   the fork's translations in `crates/ui-egui/i18n-yorusphoto/`. Shared upstream files only get small,
   commented hooks (`// yorusphoto:`).
 - **Merging upstream.** Merge PhotoCraft's latest release tag (`git fetch upstream --tags`), take upstream's

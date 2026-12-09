@@ -19,12 +19,39 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const INTERVAL: u64 = 24 * 60 * 60;
 const MAX_META: u64 = 2 << 20;
 const MAX_STATE: u64 = 512 << 10;
-// Codex's Windows package is about 180 MiB compressed (0.169: 515 MB unpacked) and growing.
+// Codex's Windows package is about 180 MiB compressed (0.169: 515 MB unpacked) and growing;
+// the macOS arm64 package was 365 MB unpacked at 0.175.
 const MAX_DOWNLOAD: u64 = 512 << 20;
 const MAX_UNPACKED: u64 = 1 << 30;
 const MAX_FILE: u64 = 768 << 20;
 const MAX_ENTRIES: usize = 2048;
+// yorusphoto: the platforms with a managed runtime. Each names its npm platform package suffix,
+// Rust target triple (the package's vendor directory), native executable and a display label.
+#[cfg(not(target_os = "macos"))]
 const TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(not(target_os = "macos"))]
+const PLATFORM: &str = "win32-x64";
+#[cfg(not(target_os = "macos"))]
+const EXECUTABLE: &str = "codex.exe";
+#[cfg(not(target_os = "macos"))]
+const PLATFORM_LABEL: &str = "Windows x64";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PLATFORM: &str = "darwin-arm64";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const TARGET: &str = "x86_64-apple-darwin";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const PLATFORM: &str = "darwin-x64";
+#[cfg(target_os = "macos")]
+const EXECUTABLE: &str = "codex";
+#[cfg(target_os = "macos")]
+const PLATFORM_LABEL: &str = "macOS";
+
+/// Whether this build can download, verify and activate Codex releases by itself.
+const fn managed_platform() -> bool {
+    cfg!(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "macos"))
+}
 const REGISTRY: &str = "https://registry.npmjs.org/@openai/codex";
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -98,8 +125,8 @@ fn perform(request: &CodexUpdateRequest, reply: &mpsc::Sender<CodexUpdateEvent>)
         emit(reply, status);
         return Ok(());
     }
-    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        return Err("Automatic Codex runtime updates currently support Windows x64. The bundled or custom runtime remains available.".into());
+    if !managed_platform() {
+        return Err("Automatic Codex runtime updates currently support Windows x64 and macOS. The bundled or custom runtime remains available.".into());
     }
     let root = crate::app_dirs::config_dir().ok_or("No writable configuration directory is available for Codex updates.")?.join("codex-updates");
     ensure_directory(&root)?;
@@ -165,14 +192,14 @@ fn install(
         emit(reply, state.status("current", bundled, active, "The latest stable Codex runtime is already available.", false));
         return Ok(());
     }
-    let native_version = format!("{version}-win32-x64");
+    let native_version = format!("{version}-{PLATFORM}");
     let expected_alias = format!("npm:@openai/codex@{native_version}");
-    if latest.pointer("/optionalDependencies/@openai~1codex-win32-x64").and_then(Value::as_str) != Some(expected_alias.as_str()) {
-        return Err("The official Codex Windows package mapping changed. The current runtime was retained.".into());
+    if latest.pointer(&format!("/optionalDependencies/@openai~1codex-{PLATFORM}")).and_then(Value::as_str) != Some(expected_alias.as_str()) {
+        return Err(format!("The official Codex {PLATFORM_LABEL} package mapping changed. The current runtime was retained."));
     }
     let metadata = fetch_json(&client, &format!("{REGISTRY}/{native_version}"), cancel)?;
     let package = Package::parse(&metadata, &version)?;
-    emit(reply, state.status("downloading", bundled, active, "Downloading and verifying the official Windows x64 Codex package.", false));
+    emit(reply, state.status("downloading", bundled, active, &format!("Downloading and verifying the official {PLATFORM_LABEL} Codex package."), false));
     let mut stage = Stage::new(root)?;
     let archive_path = stage.path.join("download.tgz");
     download(&client, &package.url, &archive_path, &package.integrity, cancel)?;
@@ -216,7 +243,7 @@ struct Package {
 }
 impl Package {
     fn parse(value: &Value, version: &str) -> Result<Self, String> {
-        let native = format!("{version}-win32-x64");
+        let native = format!("{version}-{PLATFORM}");
         if value.get("name").and_then(Value::as_str) != Some("@openai/codex") || value.get("version").and_then(Value::as_str) != Some(native.as_str()) {
             return Err("The registry returned an unexpected Codex platform package.".into());
         }
@@ -355,14 +382,21 @@ fn extract_tar(reader: impl Read, destination: &Path, version: &str, cancel: &At
         output.sync_all().map_err(|e| format!("Could not flush a Codex runtime file: {e}"))?;
         let checksum = base64::engine::general_purpose::STANDARD.encode(hash.finalize());
         files.push(json!({"path":text,"bytes":size,"sha512":checksum}));
-        if text == format!("package/vendor/{TARGET}/bin/codex.exe") || text == format!("package/vendor/{TARGET}/codex/codex.exe") {
+        // yorusphoto: keep the archive's executable bits on Unix (the macOS package ships
+        // `codex` and its helpers as 0755); never setuid, setgid or world-writable.
+        #[cfg(unix)]
+        if entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            output.set_permissions(std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("Could not mark a Codex runtime file executable: {e}"))?;
+        }
+        if text == format!("package/vendor/{TARGET}/bin/{EXECUTABLE}") || text == format!("package/vendor/{TARGET}/codex/{EXECUTABLE}") {
             if binary.is_some() {
                 return Err("The Codex package contains multiple native entrypoints.".into());
             }
             binary = Some(text);
         }
     }
-    let binary = binary.ok_or("The Codex Windows x64 package did not contain its native executable.")?;
+    let binary = binary.ok_or_else(|| format!("The Codex {PLATFORM_LABEL} package did not contain its native executable."))?;
     Ok(Manifest(json!({"format":1,"version":version,"target":TARGET,"binary":binary,"files":files})))
 }
 
@@ -491,7 +525,7 @@ fn ensure_directory(path: &Path) -> Result<(), String> {
 
 /// Resolve an installed, complete, verified release without network requests or subprocesses.
 pub fn managed_runtime() -> Option<PathBuf> {
-    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    if !managed_platform() {
         return None;
     }
     let root = crate::app_dirs::config_dir()?.join("codex-updates");
@@ -544,7 +578,7 @@ fn verified_runtime(directory: &Path, version: &str) -> Option<PathBuf> {
         return None;
     }
     let binary = manifest.get("binary")?.as_str()?;
-    if validate_relative(binary).is_err() || !binary.starts_with("package/") || !binary.ends_with("/codex.exe") {
+    if validate_relative(binary).is_err() || !binary.starts_with("package/") || !binary.ends_with(&format!("/{EXECUTABLE}")) {
         return None;
     }
     let files = manifest.get("files")?.as_array()?;
@@ -618,8 +652,26 @@ fn verified_runtime(directory: &Path, version: &str) -> Option<PathBuf> {
     Some(directory.join(binary))
 }
 
+/// The Codex runtime shipped with this copy: `codex/` beside the executable (Windows portable),
+/// or, in a macOS app bundle, `Contents/Resources/codex`, where the runtime's own signed
+/// binaries and data files leave the app's code signature intact.
+pub fn bundled_runtime_dir() -> Option<PathBuf> {
+    let executable_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // yorusphoto: macOS bundles keep non-launcher files under Contents/Resources.
+    #[cfg(target_os = "macos")]
+    if executable_dir.file_name().is_some_and(|name| name == "MacOS")
+        && let Some(contents) = executable_dir.parent()
+    {
+        let resources = contents.join("Resources").join("codex");
+        if resources.is_dir() {
+            return Some(resources);
+        }
+    }
+    Some(executable_dir.join("codex"))
+}
+
 fn bundled_version() -> Option<String> {
-    let directory = std::env::current_exe().ok()?.parent()?.join("codex");
+    let directory = bundled_runtime_dir()?;
     let value = read_json(&directory.join("codex-package.json"), MAX_STATE).ok()?;
     value.get("version")?.as_str().filter(|v| stable_version(v).is_some()).map(str::to_owned)
 }
@@ -906,8 +958,8 @@ mod tests {
     }
 
     fn package() -> Value {
-        json!({"name":"@openai/codex","version":"0.163.0-win32-x64","dist":{
-            "tarball":"https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-win32-x64.tgz",
+        json!({"name":"@openai/codex","version":format!("0.163.0-{PLATFORM}"),"dist":{
+            "tarball":format!("https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-{PLATFORM}.tgz"),
             "integrity":format!("sha512-{}",base64::engine::general_purpose::STANDARD.encode([42u8;64])),"unpackedSize":100
         }})
     }
@@ -917,7 +969,7 @@ mod tests {
         assert!(Package::parse(&package(), "0.163.0").is_ok());
         for (pointer, value) in [
             ("/dist/tarball", json!("https://example.com/codex.tgz")),
-            ("/version", json!("0.162.0-win32-x64")),
+            ("/version", json!(format!("0.162.0-{PLATFORM}"))),
             ("/dist/integrity", json!("sha1-bad")),
             ("/dist/unpackedSize", json!(MAX_UNPACKED + 1)),
         ] {
@@ -976,10 +1028,36 @@ mod tests {
         assert!(error.contains("cancelled"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn extraction_keeps_executable_bits_without_special_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Temp::new("extract-mode");
+        let path = format!("package/vendor/{TARGET}/bin/{EXECUTABLE}");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o4777);
+        header.set_size(4);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder.append_data(&mut header, &path, &b"exec"[..]).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(4);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder.append_data(&mut header, "package/readme", &b"text"[..]).unwrap();
+        let data = builder.into_inner().unwrap();
+        extract_tar(data.as_slice(), &root.0, "0.163.0", &AtomicBool::new(false)).unwrap();
+        let mode = |relative: &str| std::fs::metadata(root.0.join(relative)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&path), 0o755);
+        assert_eq!(mode("package/readme") & 0o111, 0);
+    }
+
     fn install_fixture(root: &Path, version: &str, bytes: &[u8]) -> PathBuf {
         let destination = root.join("versions").join(version);
         std::fs::create_dir_all(&destination).unwrap();
-        let path = format!("package/vendor/{TARGET}/bin/codex.exe");
+        let path = format!("package/vendor/{TARGET}/bin/{EXECUTABLE}");
         let data = archive(&path, bytes, false);
         let manifest = extract_tar(data.as_slice(), &destination, version, &AtomicBool::new(false)).unwrap();
         std::fs::write(destination.join("verified.json"), serde_json::to_vec(&manifest.0).unwrap()).unwrap();
