@@ -350,6 +350,10 @@ impl TemporaryWorkspace {
         } else {
             std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
+                // yorusphoto: on macOS, like LOCALAPPDATA: kept (Caches may be purged) and not synced.
+                .or_else(|| {
+                    if cfg!(target_os = "macos") { std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support")) } else { None }
+                })
                 .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
                 .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
                 .unwrap_or_else(std::env::temp_dir)
@@ -1169,10 +1173,12 @@ fn resolve_codex(configured: &str) -> Result<PathBuf, String> {
     }
     let executable = if cfg!(windows) { "codex.exe" } else { "codex" };
     let mut candidates = Vec::new();
+    if let Some(bundled) = crate::codex_update::bundled_runtime_dir() {
+        candidates.push(bundled.join("bin").join(executable));
+    }
     if let Ok(current) = std::env::current_exe()
         && let Some(parent) = current.parent()
     {
-        candidates.push(parent.join("codex").join("bin").join(executable));
         candidates.push(parent.join(executable));
     }
     if let Some(paths) = std::env::var_os("PATH") {
@@ -1186,6 +1192,25 @@ fn resolve_codex(configured: &str) -> Result<PathBuf, String> {
                 PathBuf::from(&roaming).join(format!("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-{arch}/vendor/{triple}/bin/codex.exe")),
             );
         }
+    }
+    // yorusphoto: an app opened from Finder gets launchd's minimal PATH, without Homebrew or npm.
+    // Native vendor binaries come first: npm's `bin/codex` is a Node script that needs `node`
+    // on that same PATH.
+    #[cfg(target_os = "macos")]
+    {
+        let (package, triple) =
+            if cfg!(target_arch = "aarch64") { ("codex-darwin-arm64", "aarch64-apple-darwin") } else { ("codex-darwin-x64", "x86_64-apple-darwin") };
+        let mut prefixes = vec![PathBuf::from("/opt/homebrew"), PathBuf::from("/usr/local")];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            prefixes.push(home.join(".npm-global"));
+            prefixes.push(home.join(".local"));
+            candidates.push(home.join(".local").join("bin").join(executable));
+        }
+        for prefix in &prefixes {
+            candidates.push(prefix.join(format!("lib/node_modules/@openai/codex/node_modules/@openai/{package}/vendor/{triple}/bin/codex")));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+        candidates.push(PathBuf::from("/usr/local/bin/codex"));
     }
     candidates
         .into_iter()

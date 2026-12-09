@@ -72,3 +72,21 @@ chat history, workspaces, generated images, and build outputs are excluded from 
 source repository. Use synthetic fixtures and isolated settings directories for
 local validation. Cargo unit and integration tests remain alongside their Rust
 source.
+
+## macOS portable
+
+On a Mac (Apple silicon) with Rust and the Xcode command-line tools (whose Python 3.9 runs the
+Codex fetch and the macOS packager), fetch the macOS runtime and
+package the app; `--platform darwin-arm64` writes `.toolchain/codex-latest/<version>-darwin-arm64`:
+
+```sh
+python3 scripts/yorusphoto/fetch_codex_runtime.py --version 0.175.0 --platform darwin-arm64
+packaging/macos/package-yorusphoto.sh
+```
+
+The script builds with the translations required and private paths remapped, checks the binaries
+with `verify_release_privacy.py`, puts the hash-checked runtime in
+`yorusphoto.app/Contents/Resources/codex`, signs the app ad hoc (or with `MACOS_SIGN_IDENTITY`) and
+writes `dist/yorusphoto-macos-arm64-portable.zip` with a SHA-256 sidecar. It refuses to replace an
+existing output; `--name` picks another. What users see is in
+[yorusphoto-macos.md](../../docs/yorusphoto-macos.md).

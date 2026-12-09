@@ -135,38 +135,43 @@ fn provider_label(provider: &str) -> Result<&'static str, String> {
 }
 
 #[cfg(windows)]
+const STORE: &str = "Windows Credential Manager";
+#[cfg(target_os = "macos")]
+const STORE: &str = "The macOS Keychain";
+
+#[cfg(any(windows, target_os = "macos"))]
 fn credential(provider: &str) -> Result<keyring::Entry, String> {
     provider_label(provider)?;
-    keyring::Entry::new("yorusphoto.direct-api", provider).map_err(|_| "Windows Credential Manager could not open the API key entry.".into())
+    keyring::Entry::new("yorusphoto.direct-api", provider).map_err(|_| format!("{STORE} could not open the API key entry."))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn load_key(provider: &str) -> Result<String, String> {
     match credential(provider)?.get_password() {
         Ok(key) => Ok(key),
         Err(keyring::Error::NoEntry) => Ok(String::new()),
-        Err(_) => Err("Windows Credential Manager could not read the API key. No plaintext fallback is used.".into()),
+        Err(_) => Err(format!("{STORE} could not read the API key. No plaintext fallback is used.")),
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn store_key(provider: &str, key: &str) -> Result<(), String> {
     let entry = credential(provider)?;
     let result = if key.is_empty() { entry.delete_credential() } else { entry.set_password(key) };
     match result {
         Ok(()) => Ok(()),
         Err(keyring::Error::NoEntry) if key.is_empty() => Ok(()),
-        Err(_) => Err("Windows Credential Manager could not save or remove the API key. No plaintext fallback is used.".into()),
+        Err(_) => Err(format!("{STORE} could not save or remove the API key. No plaintext fallback is used.")),
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn load_key(_provider: &str) -> Result<String, String> {
-    Err("Direct API secure key storage currently requires Windows Credential Manager.".into())
+    Err("Direct API secure key storage currently requires Windows Credential Manager or the macOS Keychain.".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn store_key(_provider: &str, _key: &str) -> Result<(), String> {
-    Err("Direct API secure key storage currently requires Windows Credential Manager.".into())
+    Err("Direct API secure key storage currently requires Windows Credential Manager or the macOS Keychain.".into())
 }
 
 struct Backend {

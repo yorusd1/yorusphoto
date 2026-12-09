@@ -1,8 +1,10 @@
 """Fetch and verify an official native Codex release without npm install or scripts.
 
-The Windows alias is resolved from @openai/codex's pinned npm metadata. Both tarballs
-must match registry SHA-512 integrity before bounded, link-free extraction. Output is
-a fresh repository-local toolchain directory; existing versions are never replaced.
+The platform alias (Windows x64 by default, or macOS with --platform darwin-arm64 or
+darwin-x64) is resolved from @openai/codex's pinned npm metadata. Both tarballs must
+match registry SHA-512 integrity before bounded, link-free extraction. Output is a fresh
+repository-local toolchain directory; existing versions are never replaced. Windows
+runtimes go to .toolchain/codex-latest/<version>, macOS ones to <version>-<platform>.
 """
 
 from __future__ import annotations
@@ -22,9 +24,23 @@ import urllib.request
 import uuid
 
 REGISTRY = "https://registry.npmjs.org/@openai/codex/"
-TARGET = "x86_64-pc-windows-msvc"
+# npm platform suffix -> (Rust target triple, native executable name)
+PLATFORMS = {
+    "win32-x64": ("x86_64-pc-windows-msvc", "codex.exe"),
+    "darwin-arm64": ("aarch64-apple-darwin", "codex"),
+    "darwin-x64": ("x86_64-apple-darwin", "codex"),
+}
 MAX_TARBALL = 600 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
+
+
+def sha256_file(path: Path) -> str:
+    # hashlib.file_digest needs Python 3.11; macOS ships 3.9 with its command-line tools.
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def require(condition: bool, message: str) -> None:
@@ -100,25 +116,31 @@ def extract_verified(archive: Path, destination: Path) -> None:
             require(source is not None, "Could not read a verified distribution member.")
             with source, target.open("xb") as stream:
                 shutil.copyfileobj(source, stream)
+            # Keep executables runnable on macOS; never setuid, setgid or world-writable.
+            if os.name != "nt" and member.mode & 0o111:
+                target.chmod(0o755)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="0.169.0")
     parser.add_argument("--source-dir", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--platform", choices=sorted(PLATFORMS), default="win32-x64",
+                        help="npm platform package; the executable is run once, so it must match this machine")
     args = parser.parse_args()
+    target, executable = PLATFORMS[args.platform]
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version), "Choose an exact stable version.")
     source = args.source_dir.resolve(strict=True)
     cache = source / ".toolchain" / "codex-latest"
     cache.mkdir(parents=True, exist_ok=True)
-    final = cache / args.version
+    final = cache / (args.version if args.platform == "win32-x64" else f"{args.version}-{args.platform}")
     require(not final.exists(), "The pinned runtime directory already exists; it was not changed.")
     stage = cache / f".staging-{args.version}-{uuid.uuid4().hex}"
     stage.mkdir()
     main_info = metadata(args.version)
-    alias = main_info.get("optionalDependencies", {}).get("@openai/codex-win32-x64")
-    platform_version = f"{args.version}-win32-x64"
-    require(alias == f"npm:@openai/codex@{platform_version}", "The official Windows alias differs from the expected pinned package.")
+    alias = main_info.get("optionalDependencies", {}).get(f"@openai/codex-{args.platform}")
+    platform_version = f"{args.version}-{args.platform}"
+    require(alias == f"npm:@openai/codex@{platform_version}", "The official platform alias differs from the expected pinned package.")
     platform_info = metadata(platform_version)
     archives = stage / "archives"
     archives.mkdir()
@@ -130,11 +152,11 @@ def main() -> None:
     package_info = json.loads((package / "package.json").read_text(encoding="utf-8"))
     require(package_info.get("name") == "@openai/codex" and package_info.get("version") == platform_version,
             "Extracted native package identity mismatch.")
-    vendor = package / "vendor" / TARGET
+    vendor = package / "vendor" / target
     runtime_info = json.loads((vendor / "codex-package.json").read_text(encoding="utf-8"))
-    require(runtime_info.get("version") == args.version and runtime_info.get("target") == TARGET,
+    require(runtime_info.get("version") == args.version and runtime_info.get("target") == target,
             "Extracted native runtime metadata mismatch.")
-    binary = vendor / "bin" / "codex.exe"
+    binary = vendor / "bin" / executable
     version = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True,
                              timeout=30, **hidden_process_options()).stdout.strip()
     require(version == f"codex-cli {args.version}", "Verified executable reports a different version.")
@@ -151,20 +173,19 @@ def main() -> None:
     for path in sorted(vendor.rglob("*")):
         require(not path.is_symlink(), "Native runtime contains a symbolic link.")
         if path.is_file():
-            with path.open("rb") as stream:
-                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            checksum = sha256_file(path)
             files.append({"path": path.relative_to(vendor).as_posix(), "bytes": path.stat().st_size,
                           "sha256": checksum})
     distribution = {
-        "version": args.version, "target": TARGET, "package": "@openai/codex", "platformAlias": "@openai/codex-win32-x64",
+        "version": args.version, "target": target, "package": "@openai/codex", "platformAlias": f"@openai/codex-{args.platform}",
         "platformVersion": platform_version, "platformIntegrity": platform_integrity, "wrapperIntegrity": main_integrity,
         "sourceRef": ref, "files": files,
     }
     (stage / "distribution-manifest.json").write_text(json.dumps(distribution, indent=2), encoding="utf-8")
     (stage / "registry-metadata.json").write_text(json.dumps({"main": main_info, "platform": platform_info}, indent=2), encoding="utf-8")
     stage.rename(final)
-    print(json.dumps({"version": args.version, "vendor": str(final / "native" / "package" / "vendor" / TARGET),
-                      "binary": str(final / "native" / "package" / "vendor" / TARGET / "bin" / "codex.exe"),
+    print(json.dumps({"version": args.version, "vendor": str(final / "native" / "package" / "vendor" / target),
+                      "binary": str(final / "native" / "package" / "vendor" / target / "bin" / executable),
                       "notices": str(final / "notices"), "manifest": str(final / "distribution-manifest.json"),
                       "integrityVerified": True, "files": len(files)}, indent=2))
 

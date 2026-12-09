@@ -1,6 +1,6 @@
 # yorusphoto portable with Codex and YorusAi
 
-A native Windows image editor with a Codex assistant and YorusAi image tools. Both are built into the app, with a minimal conversation-style panel on the right.
+A native Windows image editor with a Codex assistant and YorusAi image tools. Both are built into the app, with a minimal conversation-style panel on the right. A macOS build for Apple silicon is also available; what differs on a Mac is in [yorusphoto-macos.md](yorusphoto-macos.md).
 
 ## Start and sign in
 
