@@ -11,7 +11,7 @@ applies. On top of it:
   The Windows portable ships `yorusphoto.exe` and `yorusphoto-cli.exe`; settings live in the fork's own
   `yorusphoto` folders, never PhotoCraft's. Don't brand the fork with ArtCraft or PhotoCraft marks.
 - **Fork code** lives in its own files so upstream merges stay small: `apps/photocraft/src/generation*`
-  (Codex app-server client), `codex_update.rs`, `yorus_direct.rs` (provider APIs), `services/codex_history.rs`;
+  (Codex app-server client), `codex_update.rs`, `yorus_direct.rs` and `yorus_google.rs` (provider APIs), `services/codex_history.rs`;
   `crates/ui-egui/src/{codex_ui*,yorus_ai_ui.rs,ai_sidebar.rs}`; `crates/engine/src/generative_cmds*.rs`
   (`ai.*` placement commands), `crates/engine/src/flipbook_cmds.rs` (Layer › Flipbook); `packaging/windows/*yorusphoto*`, `scripts/yorusphoto/`, `docs/yorusphoto*.md`;
   the fork's translations in `crates/ui-egui/i18n-yorusphoto/`. Shared upstream files only get small,

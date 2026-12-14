@@ -444,3 +444,108 @@ fn an_animation_opens_as_frame_layers_or_as_a_flipbook_sheet() {
     assert!(session.execute(OPEN, json!({"data": gif, "frames": "grid"})).is_err());
     assert!(session.execute(OPEN, json!({"data": gif, "frames": "sheet", "columns": 0})).is_err());
 }
+
+/// Noise does not compress, so a PNG of it grows with every pixel.
+fn noisy_scene(width: u32, height: u32) -> Session {
+    let mut session = Session::new();
+    session.execute("file.new", json!({"width": width, "height": height, "mode": "rgb", "depth": 8, "background": "transparent"})).unwrap();
+    session
+        .edit("noise", |doc, active| {
+            let mut seed = 0x2545_f491_u32;
+            let mut values = Vec::with_capacity(width as usize * height as usize * 4);
+            for _ in 0..width * height {
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    values.push(f32::from((seed >> 24) as u8) / 255.0);
+                }
+                values.push(1.0);
+            }
+            doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().try_write_region(Rect::from_xywh(0, 0, width, height), &values).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    session
+}
+
+#[test]
+fn a_big_area_is_captured_with_a_reduced_reference_and_filled_at_full_size() {
+    let mut session = scene("rgb", 8);
+    session.execute("select.rect", json!({"x": 4, "y": 2, "width": 20, "height": 16})).unwrap();
+    let budget = ReferenceBudget { side: 10, pixels: 60, bytes: 1 << 20 };
+    let result = capture_within(&mut session, &json!({}), budget).unwrap();
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(20), Some(16)), "the area the result fills");
+    assert_eq!((result["referenceWidth"].as_u64(), result["referenceHeight"].as_u64()), (Some(8), Some(6)), "the area's shape within the budget");
+    let reference = decoded_image(result["reference"].as_str().unwrap(), CAPTURE, false).unwrap();
+    assert_eq!(reference.dimensions(), (8, 6));
+    assert_eq!(result["target"]["rect"], json!([4, 2, 24, 18]));
+    // A result with fewer pixels than the selection is enlarged to fill all of it.
+    let placed = session.execute(APPLY, json!({"target": result["target"], "data": solid_png(8, 6, [10, 200, 30, 255])})).unwrap();
+    let id = LayerId(placed["layer"].as_u64().unwrap());
+    let surface = session.active().unwrap().doc.layer(id).unwrap().surface().unwrap();
+    assert_eq!(surface.content_bounds(), Rect::new(4, 2, 24, 18));
+    assert!(surface.rgba(4, 2)[3] > 0.999 && surface.rgba(23, 17)[3] > 0.999);
+    assert!((surface.rgba(13, 9)[1] - 200.0 / 255.0).abs() < 0.01);
+    // The full-size limits: a reference never passes 16384 px a side or 16.7 MP.
+    let (w, h) = reference_size(20_000, 5_000, REFERENCE_BUDGET);
+    assert!(w <= MAX_SIDE && u64::from(w) * u64::from(h) <= MAX_PIXELS && w >= 8_180 && h >= 2_040, "{w} x {h}");
+    assert_eq!(reference_size(4_000, 3_000, REFERENCE_BUDGET), (4_000, 3_000), "an area within the budget keeps its size");
+}
+
+#[test]
+fn a_reference_too_big_in_bytes_is_captured_smaller() {
+    let mut session = noisy_scene(128, 96);
+    let full = capture_within(&mut session, &json!({}), REFERENCE_BUDGET).unwrap();
+    assert_eq!(full["referenceWidth"], 128);
+    let full_bytes = STANDARD.decode(full["reference"].as_str().unwrap()).unwrap().len();
+    let budget = ReferenceBudget { bytes: full_bytes * 2 / 3, ..REFERENCE_BUDGET };
+    let small = capture_within(&mut session, &json!({}), budget).unwrap();
+    let bytes = STANDARD.decode(small["reference"].as_str().unwrap()).unwrap();
+    assert!(bytes.len() <= budget.bytes, "{} > {}", bytes.len(), budget.bytes);
+    let (width, height) = (small["referenceWidth"].as_u64().unwrap(), small["referenceHeight"].as_u64().unwrap());
+    assert!((32..128).contains(&width) && height < 96, "{width} x {height}");
+    assert_eq!((small["width"].as_u64(), small["height"].as_u64()), (Some(128), Some(96)), "the placement still covers the whole area");
+    let tiny = ReferenceBudget { bytes: 16, ..REFERENCE_BUDGET };
+    assert!(capture_within(&mut session, &json!({}), tiny).is_err(), "a budget no PNG meets fails instead of looping");
+}
+
+#[test]
+fn a_margin_shows_the_surroundings_but_the_placement_keeps_to_the_selection() {
+    let mut session = scene("rgb", 8);
+    session.execute("select.rect", json!({"x": 10, "y": 8, "width": 8, "height": 6})).unwrap();
+    let result = session.execute(CAPTURE, json!({"margin": 0.5})).unwrap();
+    assert_eq!(result["target"]["rect"], json!([6, 5, 22, 17]), "half the selection's width and height on each side");
+    assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(16), Some(12)));
+    let placed = session.execute(APPLY, json!({"target": result["target"], "data": solid_png(16, 12, [200, 10, 10, 255])})).unwrap();
+    let id = LayerId(placed["layer"].as_u64().unwrap());
+    let surface = session.active().unwrap().doc.layer(id).unwrap().surface().unwrap();
+    assert_eq!(surface.content_bounds(), Rect::new(10, 8, 18, 14), "only the selected pixels change");
+    assert!(surface.rgba(10, 8)[3] > 0.999 && surface.rgba(9, 8)[3] < 0.001);
+    let wide = session.execute(CAPTURE, json!({"margin": 4})).unwrap();
+    assert_eq!(wide["target"]["rect"], json!([0, 0, 32, 24]), "kept on the canvas");
+    assert_eq!(session.execute(CAPTURE, json!({"margin": 0})).unwrap()["target"]["rect"], json!([10, 8, 18, 14]));
+    for params in [json!({"margin": -1}), json!({"margin": 5}), json!({"margin": "big"}), json!({"rect": [0, 0, 4, 4]}), json!([])] {
+        assert!(session.execute(CAPTURE, params.clone()).is_err(), "{params}");
+    }
+}
+
+#[test]
+fn results_up_to_8k_and_areas_up_to_100_mp_are_accepted() {
+    assert!(checked_result(APPLY, 8_192, 8_192).is_ok());
+    assert!(checked_result(APPLY, 22_528, 2_816).is_ok(), "8K at 8:1");
+    assert!(checked_result(APPLY, 10_880, 6_120).is_ok(), "8K at 16:9");
+    assert!(checked_result(APPLY, 8_193, 8_192).is_err());
+    assert!(checked_area(APPLY, 10_000, 10_000).is_ok());
+    assert!(checked_area(APPLY, 30_001, 10).is_err());
+    assert!(checked_area(APPLY, 10_001, 10_000).is_err());
+    // Wider than the old 16384 px limit: decoded and placed.
+    let wide = solid_png(20_000, 2, [0, 0, 255, 255]);
+    assert_eq!(decoded_frames(&wide, APPLY).unwrap()[0].0.dimensions(), (20_000, 2));
+    assert!(decoded_frames(&solid_png(30_001, 1, [0, 0, 255, 255]), APPLY).is_err());
+    let mut session = scene("rgb", 8);
+    session.execute("select.rect", json!({"x": 2, "y": 2, "width": 20, "height": 4})).unwrap();
+    let target = capture_target(&mut session);
+    let placed = session.execute(APPLY, json!({"target": target, "data": wide})).unwrap();
+    assert_eq!(placed["bounds"], json!([2, 2, 20, 4]));
+    // A new canvas may pass 16.7 MP (checked here without allocating one).
+    assert!(checked_area(OPEN, 9_000, 9_000).is_ok());
+}

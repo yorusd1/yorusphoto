@@ -769,6 +769,7 @@ pub fn native(automation: Option<photocraft_automation::AuthorizedWorkspace>) ->
         yorus_ai_generate: Some(Box::new(crate::yorus_direct::generate)),
         yorus_ai_key_status: Some(Box::new(crate::yorus_direct::key_status)),
         yorus_ai_save_key: Some(Box::new(crate::yorus_direct::save_key)),
+        yorus_ai_test_key: Some(Box::new(crate::yorus_direct::test_key)),
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             crate::crash_guard::guard("Open", || {
                 photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())

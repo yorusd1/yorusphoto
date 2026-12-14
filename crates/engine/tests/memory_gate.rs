@@ -259,3 +259,34 @@ fn the_save_wording_leads_with_freeing_memory_and_keeps_the_document() {
     assert!(err.contains("still open"), "{err}");
     drop(room);
 }
+
+/// A generated result with more pixels than its selection grows the document (`"fit":"grow"`).
+/// When the enlarged document would not fit in memory the result is still placed, fitted into
+/// the selection as with `"exact"`, and the reply says why the document kept its size.
+#[test]
+fn a_generated_result_that_cannot_grow_the_document_is_still_placed() {
+    use base64::Engine as _;
+    let room = Room::new(None);
+    let mut s = new_doc();
+    s.execute("select.rect", json!({"x": 100, "y": 100, "width": 40, "height": 30})).unwrap();
+    let target = s.execute("ai.capture", json!({})).unwrap()["target"].clone();
+    // Four times the selection on each side: the whole document would grow to 1600 x 1200 px.
+    let mut source = Session::new();
+    source.execute("file.new", json!({"width": 160, "height": 120, "background": "#00c800"})).unwrap();
+    let png = photocraft_io::export(&source.active().unwrap().doc, "png", &Default::default()).unwrap().bytes;
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let (_, steps, layers, size) = state(&s);
+    room.set(Some(SMALL));
+    let result = s.execute("ai.apply", json!({"target": target, "data": data, "fit": "grow"})).unwrap();
+    room.set(None);
+    let reason = result["growSkipped"].as_str().unwrap_or_default();
+    assert!(reason.contains("Not enough memory"), "{result}");
+    assert!(result.get("grown").is_none() && result.get("target").is_none(), "{result}");
+    let (_, after_steps, after_layers, after_size) = state(&s);
+    assert_eq!(after_size, size, "the document kept its size");
+    assert_eq!((after_steps, after_layers), (steps + 1, layers + 1), "only the placement");
+    assert_eq!(result["bounds"], json!([100, 100, 40, 30]), "fitted into the selection");
+    // With room, the same request grows the document as before.
+    let grown = s.execute("ai.apply", json!({"target": target, "data": data, "fit": "grow"})).unwrap();
+    assert_eq!(grown["grown"]["width"], 1600, "{grown}");
+}

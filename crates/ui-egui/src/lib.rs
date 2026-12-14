@@ -35,7 +35,7 @@ pub use codex_ui::{
     AgentCommand, CodexChatRequest, CodexEvent, CodexLoginEvent, CodexUpdateEvent, CodexUpdateRequest, CodexWorkspaceAction, CodexWorkspaceEvent,
     CodexWorkspaceRequest, ImageGenerationRequest, flipbook_grid,
 };
-pub use yorus_ai_ui::{DirectBounds, DirectEvent, DirectImage, DirectKeys, DirectRequest};
+pub use yorus_ai_ui::{DirectBounds, DirectEvent, DirectImage, DirectKeys, DirectRequest, GoogleOptions};
 /// yorusphoto: the product name shown in titles, menus and the interface text.
 pub const APP_NAME: &str = "yorusphoto";
 mod brush_mode_menu;

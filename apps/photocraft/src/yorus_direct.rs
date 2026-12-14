@@ -13,11 +13,21 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+// yorusphoto: Google AI Studio (Nano Banana 3 and the other Gemini image models).
+#[path = "yorus_google.rs"]
+mod google;
+
 const MAX_IMAGE: usize = 32 * 1024 * 1024;
 const MAX_INPUT: usize = 128 * 1024 * 1024;
 const MAX_JSON: usize = 48 * 1024 * 1024;
-// Match the engine's ai.apply/ai.open decode budget so paid output remains placeable.
+/// Layer Separation frames: the captured reference's own limit.
 const MAX_PIXELS: u64 = 16_777_216;
+/// A returned picture, as the engine's ai.apply/ai.open decode it (up to an 8K result), so paid
+/// output remains placeable.
+const MAX_RESULT_PIXELS: u64 = photocraft_engine::generative_cmds::MAX_RESULT_PIXELS;
+const MAX_RESULT_SIDE: u32 = photocraft_engine::generative_cmds::MAX_RESULT_SIDE;
+/// The largest returned picture file: an 8K PNG.
+const MAX_RESULT_BYTES: usize = 256 << 20;
 /// Seedream 5.5 Layer Separation returns a base and up to 99 layers.
 const MAX_LAYERS: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -104,22 +114,59 @@ pub fn save_key(provider: String, key: String, reply: Sender<Result<DirectKeys, 
     }
 }
 
+/// Check a saved key against its provider without generating anything (no charge). The reply
+/// names what the key can use, never the account.
+pub fn test_key(provider: String, reply: Sender<Result<String, String>>) {
+    let failure = reply.clone();
+    if std::thread::Builder::new()
+        .name("yorusphoto-direct-key-test".into())
+        .spawn(move || {
+            let answer = Credentials::load().and_then(|credentials| Backend::new()?.key_answer(&provider, credentials.require(&provider)?));
+            let _ = reply.send(answer);
+        })
+        .is_err()
+    {
+        let _ = failure.send(Err("Could not start the key test.".into()));
+    }
+}
+
+impl Backend {
+    /// What `key` can use at `provider`, checked without generating anything.
+    fn key_answer(&self, provider: &str, key: &str) -> Result<String, String> {
+        let label = provider_label(provider)?;
+        match provider {
+            "google" => {
+                let models = self.google_models(key, 1000)?;
+                Ok(if models.is_empty() {
+                    format!("{label} accepted the key, but lists no Nano Banana image model for it.")
+                } else {
+                    format!("{label} key works. Image models: {}.", models.join(", "))
+                })
+            }
+            "byteplus" => Ok("BytePlus ModelArk keys are checked when Seedream 5.5 runs; there is no free check.".into()),
+            _ => self.verify_key(provider, key).map(|()| format!("{label} key works.")),
+        }
+    }
+}
+
 struct Credentials {
     replicate: String,
     byteplus: String,
+    google: String,
 }
 
 impl Credentials {
     fn load() -> Result<Self, String> {
-        Ok(Self { replicate: load_key("replicate")?, byteplus: load_key("byteplus")? })
+        Ok(Self { replicate: load_key("replicate")?, byteplus: load_key("byteplus")?, google: load_key("google")? })
     }
     fn status(&self) -> DirectKeys {
-        DirectKeys { replicate: !self.replicate.is_empty(), byteplus: !self.byteplus.is_empty() }
+        DirectKeys { replicate: !self.replicate.is_empty(), byteplus: !self.byteplus.is_empty(), google: !self.google.is_empty() }
     }
     fn require(&self, provider: &str) -> Result<&str, String> {
         let value = match provider {
             "replicate" => &self.replicate,
             "byteplus" => &self.byteplus,
+            "google" => &self.google,
             _ => return Err("Unknown API provider.".into()),
         };
         if value.is_empty() { Err(format!("Add your {} API key first.", provider_label(provider)?)) } else { Ok(value) }
@@ -130,6 +177,7 @@ fn provider_label(provider: &str) -> Result<&'static str, String> {
     match provider {
         "replicate" => Ok("Replicate"),
         "byteplus" => Ok("BytePlus ModelArk"),
+        "google" => Ok("Google AI Studio"),
         _ => Err("Unknown API provider.".into()),
     }
 }
@@ -173,6 +221,7 @@ struct Backend {
     client: Client,
     replicate: String,
     byteplus: String,
+    google: String,
     poll_interval: Duration,
 }
 
@@ -188,6 +237,7 @@ impl Backend {
             client,
             replicate: "https://api.replicate.com/v1".into(),
             byteplus: "https://ark.ap-southeast.bytepluses.com/api/v3".into(),
+            google: google::BASE.into(),
             poll_interval: Duration::from_millis(2500),
         })
     }
@@ -196,6 +246,8 @@ impl Backend {
         let url = match provider {
             "replicate" => format!("{}/account", self.replicate),
             "byteplus" => return Ok(()),
+            // Listing the models is free and needs a valid key.
+            "google" => return self.google_models(key, 1000).map(|_| ()).map_err(|error| format!("{error} The key was not saved.")),
             _ => return Err("Unknown API provider.".into()),
         };
         let response = self
@@ -226,6 +278,9 @@ impl Backend {
     fn generate(&self, request: &DirectRequest, keys: &Credentials, events: &Sender<DirectEvent>) -> Result<Vec<DirectImage>, String> {
         check_cancel(&request.cancel)?;
         progress(events, "Preparing Direct API request…");
+        if google::routes_here(request) {
+            return self.google_generate(request, keys.require("google")?, events);
+        }
         // Seedream 5.5 is on BytePlus ModelArk; Replicate only hosts Seedream 5.0 Pro.
         let seedream = request.model == "seedream-5.5";
         if request.operation == "layers" || (seedream && (!keys.byteplus.is_empty() || keys.replicate.is_empty())) {
@@ -274,6 +329,7 @@ impl Backend {
             name: if request.operation == "upscale" { "Crystal Upscale".into() } else { request.model.clone() },
             z_index: 0,
             bounds: None,
+            separate: false,
         }])
     }
 
@@ -430,6 +486,7 @@ impl Backend {
                     .collect(),
                 z_index,
                 bounds,
+                separate: false,
             });
         }
         results.sort_by_key(|image| image.z_index);
@@ -454,7 +511,7 @@ impl Backend {
             if !response.status().is_success() {
                 return Err(format!("Image download failed (HTTP {}).", response.status().as_u16()));
             }
-            let bytes = read_response(response, MAX_IMAGE)?;
+            let bytes = read_response(response, MAX_RESULT_BYTES)?;
             decode_bounded(&bytes)?;
             return Ok(bytes);
         }
@@ -571,10 +628,17 @@ fn decode_image_base64(encoded: &str) -> Result<Vec<u8>, String> {
     decode_bounded(&bytes)?;
     Ok(bytes)
 }
+/// A provider picture (or a reference) decoded within what the engine places: up to an 8K
+/// result of 67,108,864 pixels and 30,000 pixels per side, from a file of up to 256 MiB.
 fn decode_bounded(bytes: &[u8]) -> Result<Image, String> {
-    image_type(bytes)?;
+    if bytes.is_empty() || bytes.len() > MAX_RESULT_BYTES {
+        return Err("The provider image is empty or larger than 256 MiB.".into());
+    }
+    if !matches!(photocraft_codecs::detect(bytes), Some(Format::Png | Format::Jpeg | Format::WebP)) {
+        return Err("The provider image must be PNG, JPEG or WebP.".into());
+    }
     let options = DecodeOptions {
-        limits: Limits { max_width: 16384, max_height: 16384, max_pixels: MAX_PIXELS, max_alloc: 512 * 1024 * 1024 },
+        limits: Limits { max_width: MAX_RESULT_SIDE, max_height: MAX_RESULT_SIDE, max_pixels: MAX_RESULT_PIXELS, max_alloc: 1 << 30 },
         ..DecodeOptions::default()
     };
     let image = photocraft_codecs::decode_with(bytes, &options).map_err(|_| "The provider image is damaged or exceeds the pixel limit.".to_owned())?;
@@ -585,11 +649,14 @@ fn decode_bounded(bytes: &[u8]) -> Result<Image, String> {
 }
 fn validate(request: &DirectRequest) -> Result<(), String> {
     check_cancel(&request.cancel)?;
-    if !["remix", "upscale", "layers"].contains(&request.operation.as_str()) {
+    if !["remix", "upscale", "layers", "extract"].contains(&request.operation.as_str()) {
         return Err("Unknown Direct API operation.".into());
     }
+    let at_google = google::routes_here(request);
     if request.operation == "remix" {
-        replicate_model(&request.model)?;
+        if !at_google {
+            replicate_model(&request.model)?;
+        }
         if request.prompt.trim().is_empty() {
             return Err("Enter a prompt first.".into());
         }
@@ -597,19 +664,20 @@ fn validate(request: &DirectRequest) -> Result<(), String> {
     if request.prompt.len() > 128 * 1024 {
         return Err("The prompt exceeds 128 KiB.".into());
     }
-    if (request.model == "seedream-5.5" || request.operation == "layers") && request.prompt.chars().count() > 4000 {
+    if (request.model == "seedream-5.5" || (request.operation == "layers" && !at_google)) && request.prompt.chars().count() > 4000 {
         return Err("Seedream prompts must contain 4,000 characters or fewer.".into());
     }
     if (request.operation != "remix" || request.model == "ideogram-4-5-precise-edit") && request.reference.is_none() {
         return Err("This tool requires a captured image or selected area.".into());
     }
-    if request.operation == "upscale" && !(2..=8).contains(&request.scale_factor) {
+    if request.operation == "upscale" && !at_google && !(2..=8).contains(&request.scale_factor) {
         return Err("Upscale factor must be between 2 and 8.".into());
     }
-    if request.operation == "upscale" {
+    if request.operation == "upscale" && !at_google {
         let width = u64::from(request.input_size[0]) * u64::from(request.scale_factor);
         let height = u64::from(request.input_size[1]) * u64::from(request.scale_factor);
-        if width == 0 || height == 0 || width > 16384 || height > 16384 || width.saturating_mul(height) > MAX_PIXELS {
+        let side = u64::from(MAX_RESULT_SIDE);
+        if width == 0 || height == 0 || width > side || height > side || width.saturating_mul(height) > MAX_RESULT_PIXELS {
             return Err("This selection and upscale factor exceed the native output limit. Choose a smaller area or factor before generating.".into());
         }
     }
@@ -624,8 +692,14 @@ fn validate(request: &DirectRequest) -> Result<(), String> {
     if total > MAX_INPUT {
         return Err("Reference images exceed the 128 MiB combined limit.".into());
     }
-    if request.operation == "layers" && (request.input_size.contains(&0) || u64::from(request.input_size[0]) * u64::from(request.input_size[1]) > MAX_PIXELS) {
+    if request.operation == "layers"
+        && !at_google
+        && (request.input_size.contains(&0) || u64::from(request.input_size[0]) * u64::from(request.input_size[1]) > MAX_PIXELS)
+    {
         return Err("Layer separation input exceeds the supported canvas size.".into());
+    }
+    if at_google {
+        google::validate(request)?;
     }
     Ok(())
 }
@@ -870,25 +944,26 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, mpsc};
 
-    struct Captured {
-        line: String,
-        headers: String,
-        body: Vec<u8>,
+    // Shared with the Google AI Studio tests (`yorus_google.rs`).
+    pub(super) struct Captured {
+        pub(super) line: String,
+        pub(super) headers: String,
+        pub(super) body: Vec<u8>,
     }
-    struct Step {
-        method: &'static str,
-        path: &'static str,
-        status: u16,
-        body: Vec<u8>,
+    pub(super) struct Step {
+        pub(super) method: &'static str,
+        pub(super) path: &'static str,
+        pub(super) status: u16,
+        pub(super) body: Vec<u8>,
     }
-    fn step(method: &'static str, path: &'static str, value: Value) -> Step {
+    pub(super) fn step(method: &'static str, path: &'static str, value: Value) -> Step {
         Step { method, path, status: 200, body: serde_json::to_vec(&value).expect("fixture JSON") }
     }
     fn fixture() -> Vec<u8> {
         let image = Image::from_u8(2, 2, ChannelLayout::Rgba, [40, 150, 200, 255].repeat(4)).expect("fixture image");
         photocraft_codecs::encode(&image, Format::Png, &EncodeOptions::default()).expect("fixture PNG")
     }
-    fn request() -> DirectRequest {
+    pub(super) fn request() -> DirectRequest {
         DirectRequest {
             operation: "remix".into(),
             model: "nano-banana-2.1".into(),
@@ -904,13 +979,14 @@ mod tests {
             background: "opaque".into(),
             max_layers: 17,
             text_layers: false,
+            google: Default::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
-    fn keys() -> Credentials {
-        Credentials { replicate: "test-only-replicate".into(), byteplus: "test-only-byteplus".into() }
+    pub(super) fn keys() -> Credentials {
+        Credentials { replicate: "test-only-replicate".into(), byteplus: "test-only-byteplus".into(), google: "test-only-google".into() }
     }
-    fn mock(steps: impl FnOnce(&str) -> Vec<Step>) -> (Backend, mpsc::Receiver<Captured>, std::thread::JoinHandle<()>) {
+    pub(super) fn mock(steps: impl FnOnce(&str) -> Vec<Step>) -> (Backend, mpsc::Receiver<Captured>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("local mock listener");
         listener.set_nonblocking(true).expect("nonblocking listener");
         let base = format!("http://{}", listener.local_addr().expect("mock address"));
@@ -963,6 +1039,7 @@ mod tests {
         let mut backend = Backend::new().expect("HTTP client");
         backend.replicate = format!("{base}/v1");
         backend.byteplus = format!("{base}/v1");
+        backend.google = format!("{base}/v1beta");
         backend.poll_interval = Duration::from_millis(1);
         (backend, receiver, handle)
     }
@@ -1295,9 +1372,17 @@ mod tests {
         assert!(validate(&request).is_err());
         request.reference = Some(fixture());
         request.operation = "upscale".into();
+        // 8192 x 8192 (an 8K picture) is the most the engine places; 16384 x 16384 is refused.
         request.input_size = [1024, 1024];
         request.scale_factor = 8;
+        assert!(validate(&request).is_ok());
+        request.input_size = [2048, 2048];
         assert!(validate(&request).is_err_and(|message| message.contains("native output limit")));
+        request.input_size = [1024, 1024];
+        request.operation = "extract".into();
+        request.model = "nano-banana-3".into();
+        request.google.extract = "x-ray".into();
+        assert!(validate(&request).is_err_and(|message| message.contains("Extract objects")), "Google options are checked too");
         let error = provider_error("Test", 401, &json!({"error":{"message":"Rejected test-only-secret"}}), "test-only-secret");
         assert!(!error.contains("test-only-secret"));
         assert!(error.contains("authentication failed"));

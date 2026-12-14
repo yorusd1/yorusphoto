@@ -507,6 +507,7 @@ pub struct Services {
     pub yorus_ai_generate: Option<crate::yorus_ai_ui::DirectGenerateFn>,
     pub yorus_ai_key_status: Option<crate::yorus_ai_ui::DirectKeyStatusFn>,
     pub yorus_ai_save_key: Option<crate::yorus_ai_ui::DirectSaveKeyFn>,
+    pub yorus_ai_test_key: Option<crate::yorus_ai_ui::DirectTestKeyFn>,
     /// Explicit interactive SVG smart-object editing; unavailable in browser and automation.
     pub open_external_svg: Option<OpenExternalSvgFn>,
     /// User-initiated desktop/browser pixel sampling.

@@ -841,7 +841,7 @@ Assign **Select Layer Under Cursor** in Keyboard Shortcuts to choose the topmost
 
 ## Native AI workflows in yorusphoto
 
-The live `engine.commands` / MCP `command_list` catalog includes native workflow metadata in addition to pure engine commands. `yorusai.run`, `yorusai.remix`, `yorusai.upscale`, `yorusai.layers`, `yorusai.inspect` and `yorusai.cancel` drive the same YorusAi Direct workflow as the right sidebar. `ai.generate`, `codex.send` and `codex.cancel` drive Codex. The provider keys are configured locally and only boolean presence is inspectable.
+The live `engine.commands` / MCP `command_list` catalog includes native workflow metadata in addition to pure engine commands. `yorusai.run`, `yorusai.remix`, `yorusai.upscale`, `yorusai.layers`, `yorusai.extract`, `yorusai.inspect` and `yorusai.cancel` drive the same YorusAi Direct workflow as the right sidebar, including its Google AI Studio (Nano Banana 3) options. `ai.generate`, `codex.send` and `codex.cancel` drive Codex. The provider keys are configured locally and only boolean presence is inspectable.
 
 `ui.inspect` exposes `assistantSidebar.tab` (`codex` or `yorusAi`), `codex.open`, `codexBusy`, `yorusAi.busy`, and `yorusAiSettings.status`. Operations start asynchronously; poll the respective status until busy is false. `window.codex`, `ai.generate` without a prompt, and `window.yorusai` select the native panel without starting a request.
 

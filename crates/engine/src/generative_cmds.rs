@@ -22,10 +22,27 @@ pub const APPLY: &str = "ai.apply";
 pub const OPEN: &str = "ai.open";
 
 /// Bounds keep both encoder work and decoded allocations independent of hostile dimensions.
+/// [`MAX_PIXELS`] and [`MAX_SIDE`] bound the reference a capture hands to a model: a bigger area
+/// is captured area-averaged down to fit them (the result still fills the whole area).
 pub const MAX_PIXELS: u64 = 16_777_216;
 pub const MAX_SIDE: u32 = 16_384;
-const MAX_ENCODED_BYTES: usize = 64 << 20;
+/// The largest area `ai.capture` reads and `ai.apply` places into: a selection on a big picture
+/// (a 300 ppi plan, say). Its reference is reduced; the returned picture is resampled to the
+/// whole area, so a result with fewer pixels than the selection still fills it.
+pub const MAX_AREA_PIXELS: u64 = 100_000_000;
+/// PSD's own limit, so a document a placement makes can still be saved as a PSD.
+pub const MAX_AREA_SIDE: u32 = 30_000;
+/// The largest picture `ai.apply` and `ai.open` decode: an 8K result (8192 x 8192 pixels, or
+/// 22528 x 2816 at 8:1).
+pub const MAX_RESULT_PIXELS: u64 = 67_108_864;
+pub const MAX_RESULT_SIDE: u32 = 30_000;
+/// A capture's reference PNG at most: Codex's bridge and the Direct providers refuse files of
+/// 32 MiB, so a bigger reference is captured at a smaller size instead of failing there.
+pub const MAX_REFERENCE_BYTES: usize = 30 << 20;
+const MAX_ENCODED_BYTES: usize = 256 << 20;
 const MAX_BASE64_CHARS: usize = MAX_ENCODED_BYTES.div_ceil(3) * 4;
+/// Decoders may hold this much for one returned picture (an 8K PNG at 16 bits is 512 MiB).
+const MAX_DECODE_ALLOC: u64 = 1 << 30;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,39 +62,59 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document open".into())
 }
 
-fn checked_size(command: &str, width: u32, height: u32) -> Result<usize> {
+fn checked_dims(command: &str, width: u32, height: u32, max_side: u32, max_pixels: u64) -> Result<usize> {
     let pixels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || pixels > MAX_PIXELS {
-        return Err(bad(command, format!("image area must be nonempty, at most {MAX_SIDE} pixels per side and {MAX_PIXELS} pixels in total")));
+    if width == 0 || height == 0 || width > max_side || height > max_side || pixels > max_pixels {
+        return Err(bad(command, format!("image area must be nonempty, at most {max_side} pixels per side and {max_pixels} pixels in total")));
     }
     usize::try_from(pixels).map_err(|_| bad(command, "image area does not fit in memory"))
 }
 
-fn encoded_png(image: &Image, command: &str) -> Result<String> {
+/// A reference image's size: within [`MAX_SIDE`] and [`MAX_PIXELS`].
+fn checked_size(command: &str, width: u32, height: u32) -> Result<usize> {
+    checked_dims(command, width, height, MAX_SIDE, MAX_PIXELS)
+}
+
+/// A captured area or a new canvas: within [`MAX_AREA_SIDE`] and [`MAX_AREA_PIXELS`].
+fn checked_area(command: &str, width: u32, height: u32) -> Result<usize> {
+    checked_dims(command, width, height, MAX_AREA_SIDE, MAX_AREA_PIXELS)
+}
+
+/// A returned picture: within [`MAX_RESULT_SIDE`] and [`MAX_RESULT_PIXELS`].
+fn checked_result(command: &str, width: u32, height: u32) -> Result<usize> {
+    checked_dims(command, width, height, MAX_RESULT_SIDE, MAX_RESULT_PIXELS)
+}
+
+fn png_bytes(image: &Image, command: &str) -> Result<Vec<u8>> {
     let options = EncodeOptions { embed_metadata: false, ..Default::default() };
     let bytes = photocraft_codecs::encode(image, Format::Png, &options).map_err(|e| bad(command, format!("cannot encode image: {e}")))?;
     if bytes.len() > MAX_ENCODED_BYTES {
-        return Err(bad(command, "encoded image exceeds 64 MiB"));
+        return Err(bad(command, "encoded image exceeds 256 MiB"));
     }
-    Ok(STANDARD.encode(bytes))
+    Ok(bytes)
+}
+
+fn encoded_png(image: &Image, command: &str) -> Result<String> {
+    png_bytes(image, command).map(|bytes| STANDARD.encode(bytes))
 }
 
 fn decoded_image(data: &str, command: &str, coverage: bool) -> Result<Image> {
     if data.len() > MAX_BASE64_CHARS {
-        return Err(bad(command, "image data exceeds 64 MiB"));
+        return Err(bad(command, "image data exceeds 256 MiB"));
     }
     let bytes = STANDARD.decode(data).map_err(|_| bad(command, "image data must be valid base64"))?;
     if bytes.len() > MAX_ENCODED_BYTES {
-        return Err(bad(command, "image data exceeds 64 MiB"));
+        return Err(bad(command, "image data exceeds 256 MiB"));
     }
     let format = photocraft_codecs::detect(&bytes).ok_or_else(|| bad(command, "image data is not PNG, JPEG or WebP"))?;
     if (coverage && format != Format::Png) || (!coverage && !matches!(format, Format::Png | Format::Jpeg | Format::WebP)) {
         return Err(bad(command, if coverage { "selection coverage must be a grayscale PNG" } else { "returned image must be PNG, JPEG or WebP" }));
     }
-    let opts =
-        DecodeOptions { limits: Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_pixels: MAX_PIXELS, max_alloc: 128 << 20 }, ..Default::default() };
+    // Coverage spans the captured area; a picture is a returned result.
+    let (max_side, max_pixels) = if coverage { (MAX_AREA_SIDE, MAX_AREA_PIXELS) } else { (MAX_RESULT_SIDE, MAX_RESULT_PIXELS) };
+    let opts = DecodeOptions { limits: Limits { max_width: max_side, max_height: max_side, max_pixels, max_alloc: MAX_DECODE_ALLOC }, ..Default::default() };
     let image = photocraft_codecs::decode_with(&bytes, &opts).map_err(|e| bad(command, format!("cannot decode image: {e}")))?;
-    checked_size(command, image.width(), image.height())?;
+    checked_dims(command, image.width(), image.height(), max_side, max_pixels)?;
     if coverage && image.layout() != ChannelLayout::Gray {
         return Err(bad(command, "selection coverage must be a grayscale PNG without alpha"));
     }
@@ -92,16 +129,18 @@ pub const MAX_FRAMES: usize = 256;
 /// the animation's full canvas by the decoder. All frames share one size.
 fn decoded_frames(data: &str, command: &str) -> Result<Vec<(Image, u32)>> {
     if data.len() > MAX_BASE64_CHARS {
-        return Err(bad(command, "image data exceeds 64 MiB"));
+        return Err(bad(command, "image data exceeds 256 MiB"));
     }
     let bytes = STANDARD.decode(data).map_err(|_| bad(command, "image data must be valid base64"))?;
     if bytes.len() > MAX_ENCODED_BYTES {
-        return Err(bad(command, "image data exceeds 64 MiB"));
+        return Err(bad(command, "image data exceeds 256 MiB"));
     }
     let format = photocraft_codecs::detect(&bytes).ok_or_else(|| bad(command, "image data is not PNG, JPEG, WebP or GIF"))?;
     // Every frame is held decoded at once: the byte budget covers the whole animation.
-    let opts =
-        DecodeOptions { limits: Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_pixels: MAX_PIXELS, max_alloc: 512 << 20 }, ..Default::default() };
+    let opts = DecodeOptions {
+        limits: Limits { max_width: MAX_RESULT_SIDE, max_height: MAX_RESULT_SIDE, max_pixels: MAX_RESULT_PIXELS, max_alloc: MAX_DECODE_ALLOC },
+        ..Default::default()
+    };
     let animation = |frames: std::result::Result<Vec<photocraft_codecs::AnimationFrame>, photocraft_codecs::CodecError>| {
         frames.map(|frames| frames.into_iter().map(|f| (f.image, f.delay_ms)).collect::<Vec<_>>()).map_err(|e| bad(command, format!("cannot decode animation: {e}")))
     };
@@ -120,7 +159,7 @@ fn decoded_frames(data: &str, command: &str) -> Result<Vec<(Image, u32)>> {
         return Err(bad(command, format!("the returned animation has more than {MAX_FRAMES} frames")));
     }
     for (image, _) in &frames {
-        checked_size(command, image.width(), image.height())?;
+        checked_result(command, image.width(), image.height())?;
         if image.dimensions() != size {
             return Err(bad(command, "the animation's frames differ in size"));
         }
@@ -185,49 +224,110 @@ fn frame_name(name: &str, index: usize, count: usize, delay_ms: u32) -> String {
     if delay_ms > 0 { format!("{name} · frame {number} of {count} · {delay_ms} ms") } else { format!("{name} · frame {number} of {count}") }
 }
 
-/// One frame as a layer's pixels at `area`: resampled to the rectangle (repeating border pixels,
-/// as Image Size does), converted to the document's colour and masked by the captured coverage.
-fn frame_surface(image: &Image, area: Rect, format: PixelFormat, destination: &Profile, coverage: Option<&[f32]>, command: &str) -> Result<Surface> {
-    let profile = image_profile(image, command)?;
-    let source_area = Rect::from_xywh(0, 0, image.width(), image.height());
-    let rgba = image.to_rgba_f32();
-    let mut source = Surface::new(PixelFormat::RGBA32F);
-    source.try_write_region(source_area, &rgba).map_err(|e| bad(command, format!("cannot allocate returned image: {e}")))?;
-    drop(rgba);
-    // The final write keeps the rectangle exact even with fully transparent edges in the PNG.
+/// Rows converted at a time when a picture is read or placed, so a placement holds the picture,
+/// its resampled copy and the layer but never another full-size float copy of any of them.
+const PLACE_BAND: u32 = 256;
+
+/// Working bytes per placed pixel besides the layers themselves: the resampled RGBA float
+/// picture, the coverage as floats and the decoded 16-bit coverage.
+const PLACE_BYTES_PER_PX: u64 = 16 + 4 + 2;
+
+/// `image` as an RGBA float surface at (0, 0), converted (and, with a `transform`, colour
+/// converted) a band of rows at a time, so an 8K picture is never held twice as floats.
+fn image_surface(image: &Image, transform: Option<&Transform>, command: &str) -> Result<Surface> {
+    let pixel = image.layout().channels() * image.sample_type().bytes();
+    let row_bytes = image.width() as usize * pixel;
+    let mut surface = Surface::new(PixelFormat::RGBA32F);
+    let mut row = 0u32;
+    while row < image.height() {
+        let rows = PLACE_BAND.min(image.height() - row);
+        let start = row as usize * row_bytes;
+        let data = image.data().get(start..start + rows as usize * row_bytes).ok_or_else(|| bad(command, "the returned image is truncated"))?;
+        let band = Image::from_raw(image.width(), rows, image.layout(), image.sample_type(), data.to_vec())
+            .map_err(|e| bad(command, format!("cannot read the returned image: {e}")))?;
+        let mut rgba = band.to_rgba_f32();
+        drop(band);
+        if let Some(transform) = transform {
+            transform.apply(&mut rgba, 4);
+        }
+        let top = i32::try_from(row).map_err(|_| bad(command, "the returned image is too tall"))?;
+        surface
+            .try_write_region(Rect::from_xywh(0, top, image.width(), rows), &rgba)
+            .map_err(|e| bad(command, format!("cannot allocate returned image: {e}")))?;
+        row += rows;
+    }
+    Ok(surface)
+}
+
+/// `source` (an `image`-sized picture at (0, 0)) resampled to `width` x `height`, repeating border
+/// pixels as Image Size does: a picture with fewer pixels than that is enlarged to fill it, one
+/// with more is reduced, and one already that size is kept as it is.
+fn fitted(source: Surface, image: (u32, u32), width: u32, height: u32) -> Surface {
+    if image == (width, height) {
+        return source;
+    }
     let resized = resize_surface_in_canvas(
         &source,
-        f64::from(area.width()) / f64::from(image.width()),
-        f64::from(area.height()) / f64::from(image.height()),
+        f64::from(width) / f64::from(image.0),
+        f64::from(height) / f64::from(image.1),
         Resample::Bicubic,
-        source_area,
+        Rect::from_xywh(0, 0, image.0, image.1),
     );
     drop(source);
-    let local_area = Rect::from_xywh(0, 0, area.width(), area.height());
-    let rgba = crate::allocation::read_region(&resized, local_area, "resampling the generated image")?;
-    drop(resized);
+    resized
+}
+
+/// One frame as a layer's pixels at `area`: resampled to the rectangle ([`fitted`]), converted to
+/// the document's colour and masked by the captured coverage.
+fn frame_surface(image: &Image, area: Rect, format: PixelFormat, destination: &Profile, coverage: Option<&[f32]>, command: &str) -> Result<Surface> {
+    let profile = image_profile(image, command)?;
+    let count = checked_area(command, area.width(), area.height())?;
+    if coverage.is_some_and(|coverage| coverage.len() != count) {
+        return Err(bad(command, "captured selection coverage does not match the placed rectangle"));
+    }
+    // The band reads below keep the rectangle exact even with fully transparent edges in the PNG.
+    let resized = fitted(image_surface(image, None, command)?, image.dimensions(), area.width(), area.height());
     let transform = Transform::new(&profile, destination, Intent::RelativeColorimetric, true)
         .map_err(|e| bad(command, format!("cannot convert image to document color: {e}")))?;
-    let count = checked_size(command, area.width(), area.height())?;
     let channels = format.channels();
-    let mut pixels = crate::allocation::filled(count * channels, 0.0f32, "converting the generated image")?;
-    transform.convert_f32(&rgba, 4, &mut pixels, channels, true);
-    if let Some(coverage) = coverage {
-        for (pixel, weight) in pixels.chunks_exact_mut(channels).zip(coverage) {
-            if let Some(alpha) = pixel.last_mut() {
-                *alpha *= weight.clamp(0.0, 1.0);
+    let width = area.width() as usize;
+    let mut surface = Surface::new(format);
+    let mut row = 0u32;
+    while row < area.height() {
+        let rows = PLACE_BAND.min(area.height() - row);
+        let top = i32::try_from(row).map_err(|_| bad(command, "the placed rectangle is too tall"))?;
+        let rgba = crate::allocation::read_region(&resized, Rect::from_xywh(0, top, area.width(), rows), "resampling the generated image")?;
+        let mut pixels = crate::allocation::filled(width * rows as usize * channels, 0.0f32, "converting the generated image")?;
+        transform.convert_f32(&rgba, 4, &mut pixels, channels, true);
+        drop(rgba);
+        if let Some(coverage) = coverage {
+            let start = row as usize * width;
+            let weights = coverage.get(start..start + width * rows as usize).ok_or_else(|| bad(command, "captured selection coverage is too short"))?;
+            for (pixel, weight) in pixels.chunks_exact_mut(channels).zip(weights) {
+                let weight = weight.clamp(0.0, 1.0);
+                if weight <= 0.0 {
+                    // Unselected pixels stay empty, so a capture with a margin keeps the layer's
+                    // bounds to the selection.
+                    pixel.fill(0.0);
+                } else if let Some(alpha) = pixel.last_mut() {
+                    *alpha *= weight;
+                }
             }
         }
+        surface
+            .try_write_region(Rect::from_xywh(area.x0, area.y0 + top, area.width(), rows), &pixels)
+            .map_err(|e| bad(command, format!("cannot allocate generated layer: {e}")))?;
+        row += rows;
     }
-    let mut surface = Surface::new(format);
-    surface.try_write_region(area, &pixels).map_err(|e| bad(command, format!("cannot allocate generated layer: {e}")))?;
+    drop(resized);
     surface.prune();
     Ok(surface)
 }
 
-/// The largest document a growing placement (`"fit":"grow"`) makes: room for big game textures
-/// and sprite sheets, bounded so one result can never ask for an unbounded canvas.
-pub const MAX_GROWN_SIDE: u32 = 16_384;
+/// The largest document a growing placement (`"fit":"grow"`) makes: room for an 8K result in a
+/// small selection, big game textures and sprite sheets, bounded so one result can never ask for
+/// an unbounded canvas (and within PSD's 30,000 pixels per side).
+pub const MAX_GROWN_SIDE: u32 = 30_000;
 pub const MAX_GROWN_PIXELS: u64 = 100_000_000;
 
 /// How `ai.apply` treats a result with more pixels than the captured rectangle: `"exact"` (the
@@ -278,42 +378,141 @@ fn resample_coverage(values: &[f32], from: (u32, u32), to: (u32, u32)) -> Vec<f3
     out
 }
 
+/// How far `margin` may widen a capture around the selection: four times its size on each side.
+const MAX_MARGIN: f64 = 4.0;
+
+/// What a capture's reference keeps to (tests use small ones).
+#[derive(Clone, Copy, Debug)]
+struct ReferenceBudget {
+    side: u32,
+    pixels: u64,
+    bytes: usize,
+}
+
+const REFERENCE_BUDGET: ReferenceBudget = ReferenceBudget { side: MAX_SIDE, pixels: MAX_PIXELS, bytes: MAX_REFERENCE_BYTES };
+
+/// The largest size of a `width` x `height` area's shape that fits `budget`'s side and pixels: the
+/// area itself when it already fits.
+fn reference_size(width: u32, height: u32, budget: ReferenceBudget) -> (u32, u32) {
+    let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let scale = (f64::from(budget.side) / w.max(h)).min((budget.pixels as f64 / (w * h)).sqrt());
+    if !scale.is_finite() || scale >= 1.0 {
+        return (width, height);
+    }
+    (((w * scale).floor() as u32).max(1), ((h * scale).floor() as u32).max(1))
+}
+
+/// The area a capture reads: the selection's bounds (or the canvas) widened by `margin`, a
+/// fraction of the bounds' width on the left and right and of their height above and below, and
+/// kept on the canvas. The coverage still holds only the selection, so a placement with that
+/// target changes only the selected pixels while the model sees what surrounds them.
+fn capture_area(doc: &Document, p: &Value) -> Result<Rect> {
+    let fields = p.as_object().ok_or_else(|| bad(CAPTURE, "capture accepts an object"))?;
+    if let Some(key) = fields.keys().find(|key| key.as_str() != "margin") {
+        return Err(bad(CAPTURE, format!("unknown capture field `{key}`; only `margin` is accepted")));
+    }
+    let margin = match fields.get("margin") {
+        None | Some(Value::Null) => 0.0,
+        Some(value) => value
+            .as_f64()
+            .filter(|margin| (0.0..=MAX_MARGIN).contains(margin))
+            .ok_or_else(|| bad(CAPTURE, format!("`margin` must be a number from 0 to {MAX_MARGIN}")))?,
+    };
+    let canvas = doc.bounds();
+    let bounds = doc.selection.as_ref().map_or(canvas, |mask| mask.content_bounds().intersect(&canvas));
+    if margin <= 0.0 || bounds.is_empty() {
+        return Ok(bounds);
+    }
+    let widen = |side: u32| (f64::from(side) * margin).round().min(f64::from(i32::MAX / 4)) as i32;
+    let (dx, dy) = (widen(bounds.width()), widen(bounds.height()));
+    Ok(Rect::new(bounds.x0.saturating_sub(dx), bounds.y0.saturating_sub(dy), bounds.x1.saturating_add(dx), bounds.y1.saturating_add(dy)).intersect(&canvas))
+}
+
+/// The visible merged `area` as sRGB PNG bytes of `size` pixels: the area itself, or area-averaged
+/// down to a smaller size without a full-size composite.
+fn reference_png(doc: &Document, area: Rect, size: (u32, u32), transform: &Transform) -> Result<Vec<u8>> {
+    let count = checked_size(CAPTURE, size.0, size.1)?;
+    crate::allocation::checkpoint("capturing the generation reference")?;
+    let buffer = if size == (area.width(), area.height()) {
+        photocraft_compose::render(doc, area)
+    } else {
+        photocraft_compose::render_reduced_rect(doc, area, size.0, size.1)
+    };
+    if buffer.px.len() != count {
+        return Err(bad(CAPTURE, "cannot render the generation reference"));
+    }
+    let mut rgba = crate::allocation::capacity(count * 4, "capturing the generation reference")?;
+    rgba.extend(buffer.px.iter().flatten().copied());
+    drop(buffer);
+    transform.apply(&mut rgba, 4);
+    let image = Image::from_normalized(size.0, size.1, ChannelLayout::Rgba, CodecSample::U8, &rgba)
+        .map_err(|e| bad(CAPTURE, e.to_string()))?
+        .with_icc(Some(Builtin::Srgb.profile().to_bytes().to_vec()));
+    drop(rgba);
+    png_bytes(&image, CAPTURE)
+}
+
+/// The selection's coverage of `area` as a 16-bit grayscale PNG (base64), read a band at a time.
+fn coverage_png(mask: &Surface, area: Rect, count: usize) -> Result<String> {
+    let channel_count = mask.format().channels().max(1);
+    let mut gray = crate::allocation::capacity(count, "capturing the original selection")?;
+    let mut row = 0u32;
+    while row < area.height() {
+        let rows = PLACE_BAND.min(area.height() - row);
+        let top = i32::try_from(row).map_err(|_| bad(CAPTURE, "the captured area is too tall"))?;
+        let values = crate::allocation::read_region(mask, Rect::from_xywh(area.x0, area.y0 + top, area.width(), rows), "capturing the original selection")?;
+        gray.extend(values.chunks_exact(channel_count).map(|pixel| pixel.first().copied().unwrap_or(0.0).clamp(0.0, 1.0)));
+        row += rows;
+    }
+    let image = Image::from_normalized(area.width(), area.height(), ChannelLayout::Gray, CodecSample::U16, &gray).map_err(|e| bad(CAPTURE, e.to_string()))?;
+    drop(gray);
+    encoded_png(&image, CAPTURE)
+}
+
 /// Read the visible merged rectangle as sRGB PNG; capture never changes history or clipboard.
 pub fn capture(s: &mut Session, p: &Value) -> Result<Value> {
-    if p.as_object().is_none_or(|p| !p.is_empty()) {
-        return Err(bad(CAPTURE, "capture accepts an empty object"));
-    }
+    capture_within(s, p, REFERENCE_BUDGET)
+}
+
+/// [`capture`] with the reference kept to `budget`. An area bigger than the budget's side or
+/// pixels is captured area-averaged down to fit them, and a reference whose PNG would pass the
+/// budget's bytes (a noisy photo) is captured smaller again, so a big selection never fails
+/// here or at the provider: the placement still fills the whole area at full resolution.
+fn capture_within(s: &mut Session, p: &Value, budget: ReferenceBudget) -> Result<Value> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let doc = &st.doc;
-    let canvas = doc.bounds();
     let coordinate_limit = i32::MAX as u32 - photocraft_geom::TILE_SIZE as u32;
     if doc.size.width > coordinate_limit || doc.size.height > coordinate_limit {
         return Err(bad(CAPTURE, "canvas dimensions exceed document coordinates"));
     }
-    let area = doc.selection.as_ref().map_or(canvas, |mask| mask.content_bounds().intersect(&canvas));
-    let count = checked_size(CAPTURE, area.width(), area.height())?;
+    let area = capture_area(doc, p)?;
+    let count = checked_area(CAPTURE, area.width(), area.height())?;
     crate::allocation::checkpoint("capturing the generation reference")?;
-    let buffer = photocraft_compose::render(doc, area);
-    let mut rgba = crate::allocation::capacity(count * 4, "capturing the generation reference")?;
-    rgba.extend(buffer.px.iter().flatten().copied());
     let profile = crate::color_cmds::composite_profile(doc);
     let transform = Transform::new(&profile, Builtin::Srgb.profile(), Intent::RelativeColorimetric, true)
         .map_err(|e| bad(CAPTURE, format!("cannot convert reference to sRGB: {e}")))?;
-    transform.apply(&mut rgba, 4);
-    let image = Image::from_normalized(area.width(), area.height(), ChannelLayout::Rgba, CodecSample::U8, &rgba)
-        .map_err(|e| bad(CAPTURE, e.to_string()))?
-        .with_icc(Some(Builtin::Srgb.profile().to_bytes().to_vec()));
-    let reference = encoded_png(&image, CAPTURE)?;
-    let coverage = match &doc.selection {
-        Some(mask) => {
-            let values = crate::allocation::read_region(mask, area, "capturing the original selection")?;
-            let channel_count = mask.format().channels().max(1);
-            let mut gray = crate::allocation::capacity(count, "capturing the original selection")?;
-            gray.extend(values.chunks_exact(channel_count).map(|pixel| pixel.first().copied().unwrap_or(0.0).clamp(0.0, 1.0)));
-            let image =
-                Image::from_normalized(area.width(), area.height(), ChannelLayout::Gray, CodecSample::U16, &gray).map_err(|e| bad(CAPTURE, e.to_string()))?;
-            Some(encoded_png(&image, CAPTURE)?)
+    let mut size = reference_size(area.width(), area.height(), budget);
+    let mut bytes = reference_png(doc, area, size, &transform)?;
+    // PNG bytes grow about with the pixel count, so one smaller try is nearly always enough.
+    for _ in 0..8 {
+        if bytes.len() <= budget.bytes {
+            break;
         }
+        let factor = ((budget.bytes as f64 / bytes.len() as f64).sqrt() * 0.92).clamp(0.25, 0.95);
+        let smaller = (((f64::from(size.0) * factor).floor() as u32).max(1), ((f64::from(size.1) * factor).floor() as u32).max(1));
+        if smaller == size {
+            break;
+        }
+        size = smaller;
+        bytes = reference_png(doc, area, size, &transform)?;
+    }
+    if bytes.len() > budget.bytes {
+        return Err(bad(CAPTURE, format!("the generation reference cannot be made smaller than {} MiB", budget.bytes >> 20)));
+    }
+    let reference = STANDARD.encode(&bytes);
+    drop(bytes);
+    let coverage = match &doc.selection {
+        Some(mask) => Some(coverage_png(mask, area, count)?),
         None => None,
     };
     let target = Target {
@@ -323,13 +522,21 @@ pub fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         rect: [area.x0, area.y0, area.x1, area.y1],
         coverage,
     };
-    Ok(json!({"target": target, "reference": reference, "mimeType": "image/png", "width": area.width(), "height": area.height()}))
+    Ok(json!({
+        "target": target,
+        "reference": reference,
+        "mimeType": "image/png",
+        "width": area.width(),
+        "height": area.height(),
+        "referenceWidth": size.0,
+        "referenceHeight": size.1,
+    }))
 }
 
 fn target_from(p: &Value, s: &Session) -> Result<(Target, Rect)> {
     let value = p.get("target").ok_or_else(|| bad(APPLY, "missing captured `target`"))?;
     if value.get("coverage").and_then(Value::as_str).is_some_and(|data| data.len() > MAX_BASE64_CHARS) {
-        return Err(bad(APPLY, "captured selection data exceeds 64 MiB"));
+        return Err(bad(APPLY, "captured selection data exceeds 256 MiB"));
     }
     let target = Target::deserialize(value).map_err(|e| bad(APPLY, format!("invalid captured target: {e}")))?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
@@ -348,7 +555,7 @@ fn target_from(p: &Value, s: &Session) -> Result<(Target, Rect)> {
     }
     let [x0, y0, x1, y1] = target.rect;
     let area = Rect::new(x0, y0, x1, y1);
-    checked_size(APPLY, area.width(), area.height())?;
+    checked_area(APPLY, area.width(), area.height())?;
     if x0 < 0 || y0 < 0 || !st.doc.bounds().contains_rect(&area) {
         return Err(bad(APPLY, "captured rectangle must lie inside the original canvas"));
     }
@@ -403,34 +610,53 @@ pub fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let picture = frames.first().map(|(image, _)| image.dimensions()).ok_or_else(|| bad(APPLY, "the returned animation has no frames"))?;
     let mut grown = None;
-    let scale = if grow { growth_scale(target.canvas, area, picture) } else { 1.0 };
+    let mut grow_skipped = None;
+    // Every frame's layer is held until the edit commits: refuse up front rather than run out.
+    let count = frames.len();
+    let place_bytes = |format: PixelFormat| PLACE_BYTES_PER_PX.saturating_add((format.bytes_per_pixel() as u64).saturating_mul(count as u64));
+    let doc_format = s.active().ok_or(EngineError::NoDocument)?.doc.pixel_format();
+    let mut scale = if grow { growth_scale(target.canvas, area, picture) } else { 1.0 };
+    if scale > 1.0 {
+        let planned = Rect::from_xywh(0, 0, (f64::from(area.width()) * scale).ceil() as u32, (f64::from(area.height()) * scale).ceil() as u32);
+        if let Err(error) = crate::allocation::check_dense(planned, place_bytes(doc_format), "placing the generated image on the enlarged document") {
+            grow_skipped = Some(error.to_string());
+            scale = 1.0;
+        }
+    }
     if scale > 1.0 {
         let [width, height] = target.canvas;
         let wanted = |side: u32| (f64::from(side) * scale).round().clamp(1.0, f64::from(MAX_GROWN_SIDE)) as u32;
         crate::allocation::checkpoint("enlarging the document for the generated image")?;
-        s.execute("image.imageSize", json!({"width": wanted(width), "height": wanted(height), "resample": "bicubicSmoother"}))?;
-        let st = s.active().ok_or(EngineError::NoDocument)?;
-        let (new_width, new_height) = (st.doc.size.width, st.doc.size.height);
-        let (sx, sy) = (f64::from(new_width) / f64::from(width), f64::from(new_height) / f64::from(height));
-        let edge = |value: i32, factor: f64, limit: u32| ((f64::from(value) * factor).round() as i64).clamp(0, i64::from(limit)) as i32;
-        let scaled = Rect::new(edge(area.x0, sx, new_width), edge(area.y0, sy, new_height), edge(area.x1, sx, new_width), edge(area.y1, sy, new_height));
-        checked_size(APPLY, scaled.width(), scaled.height())?;
-        if let Some(values) = coverage.take() {
-            let resampled = resample_coverage(&values, (area.width(), area.height()), (scaled.width(), scaled.height()));
-            let image = Image::from_normalized(scaled.width(), scaled.height(), ChannelLayout::Gray, CodecSample::U16, &resampled)
-                .map_err(|e| bad(APPLY, e.to_string()))?;
-            target.coverage = Some(encoded_png(&image, APPLY)?);
-            coverage = Some(resampled);
+        // A document too big to enlarge (memory, a locked layer) still gets the result: it is
+        // fitted into the rectangle as with "exact", and the reason is reported.
+        match s.execute("image.imageSize", json!({"width": wanted(width), "height": wanted(height), "resample": "bicubicSmoother"})) {
+            Err(error) => grow_skipped = Some(error.to_string()),
+            Ok(_) => {
+                let st = s.active().ok_or(EngineError::NoDocument)?;
+                let (new_width, new_height) = (st.doc.size.width, st.doc.size.height);
+                let (sx, sy) = (f64::from(new_width) / f64::from(width), f64::from(new_height) / f64::from(height));
+                let edge = |value: i32, factor: f64, limit: u32| ((f64::from(value) * factor).round() as i64).clamp(0, i64::from(limit)) as i32;
+                let scaled =
+                    Rect::new(edge(area.x0, sx, new_width), edge(area.y0, sy, new_height), edge(area.x1, sx, new_width), edge(area.y1, sy, new_height));
+                checked_area(APPLY, scaled.width(), scaled.height())?;
+                if let Some(values) = coverage.take() {
+                    let resampled = resample_coverage(&values, (area.width(), area.height()), (scaled.width(), scaled.height()));
+                    let image = Image::from_normalized(scaled.width(), scaled.height(), ChannelLayout::Gray, CodecSample::U16, &resampled)
+                        .map_err(|e| bad(APPLY, e.to_string()))?;
+                    target.coverage = Some(encoded_png(&image, APPLY)?);
+                    coverage = Some(resampled);
+                }
+                target.canvas = [new_width, new_height];
+                target.rect = [scaled.x0, scaled.y0, scaled.x1, scaled.y1];
+                area = scaled;
+                grown = Some(json!({"width": new_width, "height": new_height, "scale": sx}));
+            }
         }
-        target.canvas = [new_width, new_height];
-        target.rect = [scaled.x0, scaled.y0, scaled.x1, scaled.y1];
-        area = scaled;
-        grown = Some(json!({"width": new_width, "height": new_height, "scale": sx}));
     }
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let format = st.doc.pixel_format();
     let destination = crate::color_cmds::document_profile(&st.doc);
-    let count = frames.len();
+    crate::allocation::check_dense(area, place_bytes(format), "placing the generated image")?;
     let mut layers = Vec::with_capacity(count);
     for (index, (image, delay)) in frames.iter().enumerate() {
         crate::allocation::checkpoint("placing a generated frame")?;
@@ -467,29 +693,30 @@ pub fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         fields.insert("grown".into(), grown);
         fields.insert("target".into(), serde_json::to_value(&target).map_err(|e| bad(APPLY, e.to_string()))?);
     }
+    if let (Some(reason), Some(fields)) = (grow_skipped, out.as_object_mut()) {
+        fields.insert("growSkipped".into(), Value::String(reason));
+    }
     Ok(out)
 }
 
-/// One frame converted to sRGB pixels at `size`, for a new document.
-fn open_pixels(image: &Image, size: (u32, u32), command: &str) -> Result<Vec<f32>> {
-    let (width, height) = size;
+/// One frame written into `surface` (a new document's layer) at `cell`: converted to sRGB and
+/// resampled to the cell's size ([`fitted`]), a band of rows at a time.
+fn open_frame(surface: &mut Surface, image: &Image, cell: Rect, command: &str) -> Result<()> {
     let profile = image_profile(image, command)?;
     let transform = Transform::new(&profile, Builtin::Srgb.profile(), Intent::RelativeColorimetric, true)
         .map_err(|e| bad(command, format!("cannot convert returned image to sRGB: {e}")))?;
-    let mut rgba = image.to_rgba_f32();
-    transform.apply(&mut rgba, 4);
-    let source_area = Rect::from_xywh(0, 0, image.width(), image.height());
-    let mut source = Surface::new(PixelFormat::RGBA32F);
-    source.try_write_region(source_area, &rgba).map_err(|e| bad(command, format!("cannot allocate returned image: {e}")))?;
-    drop(rgba);
-    let resized = resize_surface_in_canvas(
-        &source,
-        f64::from(width) / f64::from(image.width()),
-        f64::from(height) / f64::from(image.height()),
-        Resample::Bicubic,
-        source_area,
-    );
-    crate::allocation::read_region(&resized, Rect::from_xywh(0, 0, width, height), "resampling the generated image")
+    let resized = fitted(image_surface(image, Some(&transform), command)?, image.dimensions(), cell.width(), cell.height());
+    let mut row = 0u32;
+    while row < cell.height() {
+        let rows = PLACE_BAND.min(cell.height() - row);
+        let top = i32::try_from(row).map_err(|_| bad(command, "the generated canvas is too tall"))?;
+        let pixels = crate::allocation::read_region(&resized, Rect::from_xywh(0, top, cell.width(), rows), "resampling the generated image")?;
+        surface
+            .try_write_region(Rect::from_xywh(cell.x0, cell.y0 + top, cell.width(), rows), &pixels)
+            .map_err(|e| bad(command, format!("cannot allocate generated canvas: {e}")))?;
+        row += rows;
+    }
+    Ok(())
 }
 
 /// The columns of a flipbook sheet for `count` frames: the given number, or the smallest square
@@ -527,7 +754,7 @@ pub fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let dimensions = match (dimension("width")?, dimension("height")?) {
         (None, None) => None,
         (Some(width), Some(height)) => {
-            checked_size(OPEN, width, height)?;
+            checked_area(OPEN, width, height)?;
             Some((width, height))
         }
         _ => return Err(bad(OPEN, "provide both `width` and `height`, or omit both")),
@@ -551,18 +778,25 @@ pub fn open(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (width, height)
     };
-    checked_size(OPEN, canvas_width, canvas_height)?;
+    checked_area(OPEN, canvas_width, canvas_height)?;
     let mut document = Document::new(name, Size::new(canvas_width, canvas_height), photocraft_color::ColorMode::Rgb, depth);
     document.icc_profile = Some(std::sync::Arc::new(Builtin::Srgb.profile().to_bytes().to_vec()));
+    // One layer per frame (or one sheet) plus the resampled frame being written.
+    let layers = if sheet { 1 } else { count as u64 };
+    let canvas = Rect::from_xywh(0, 0, canvas_width, canvas_height);
+    crate::allocation::check_dense(
+        canvas,
+        16u64.saturating_add((document.pixel_format().bytes_per_pixel() as u64).saturating_mul(layers)),
+        "opening the generated image",
+    )?;
     let mut ids = Vec::with_capacity(count);
     if sheet {
         let mut surface = Surface::new(document.pixel_format());
         for (index, (image, _)) in frames.iter().enumerate() {
             crate::allocation::checkpoint("laying out the flipbook sheet")?;
-            let pixels = open_pixels(image, (width, height), OPEN)?;
             let (column, row) = (to_u32(index % columns)?, to_u32(index / columns)?);
             let cell = Rect::from_xywh(i32::try_from(column * width).map_err(|_| bad(OPEN, "the flipbook sheet is too large"))?, i32::try_from(row * height).map_err(|_| bad(OPEN, "the flipbook sheet is too large"))?, width, height);
-            surface.try_write_region(cell, &pixels).map_err(|e| bad(OPEN, format!("cannot allocate the flipbook sheet: {e}")))?;
+            open_frame(&mut surface, image, cell, OPEN)?;
         }
         surface.prune();
         let layer = Layer::new(format!("{name} · flipbook {columns}x{rows}"), LayerContent::Raster(surface));
@@ -571,9 +805,8 @@ pub fn open(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         for (index, (image, delay)) in frames.iter().enumerate() {
             crate::allocation::checkpoint("opening a generated frame")?;
-            let pixels = open_pixels(image, (width, height), OPEN)?;
             let mut surface = Surface::new(document.pixel_format());
-            surface.try_write_region(Rect::from_xywh(0, 0, width, height), &pixels).map_err(|e| bad(OPEN, format!("cannot allocate generated canvas: {e}")))?;
+            open_frame(&mut surface, image, Rect::from_xywh(0, 0, width, height), OPEN)?;
             surface.prune();
             let mut layer = Layer::new(if count > 1 { frame_name(name, index, count, *delay) } else { "Generated image".to_owned() }, LayerContent::Raster(surface));
             layer.visible = index == 0;
@@ -602,7 +835,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Capture Generation Reference",
             menu: &[],
             shortcut: None,
-            params: "{} (capture visible merged selection bounds, or canvas, as sRGB PNG; returns reference, target, width, height; no document edit)",
+            params: r#"{"margin":0..4?} (capture the visible merged selection bounds, or the canvas, as sRGB PNG; `margin` widens the area by that fraction of the bounds on each side so a model sees the surroundings, while the target's coverage keeps only the selection; areas up to 100 MP and 30000 px per side; the reference is area-averaged down to at most 16384 px per side, 16.7 MP and 30 MiB, so returns reference, target, width/height (the area placed into) and referenceWidth/referenceHeight; no document edit)"#,
             enabled: has_doc,
             run: capture,
             journal: false,
@@ -612,7 +845,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Place Generated Image",
             menu: &[],
             shortcut: None,
-            params: r#"{"target":json (the unmodified ai.capture target, or the `target` a previous grown placement returned),"data":text (base64 PNG/JPEG/WebP, or an animated GIF/WebP),"name":text?,"fit":"exact"|"grow"?,"grid":{"columns":1..16,"rows":1..16,"count":u32?}? (a still image laid out as a flipbook sheet: cut into its first `count` cells, read left to right then top to bottom)} (new pixel layers at captured bounds and coverage: one for a still image, one per frame for an animation, the first shown; "grow" first enlarges the whole document (Image Size, Bicubic Smoother, at most 16384 px per side and 100 MP) so a result with more pixels than the rectangle keeps them, and returns the new `target` and `grown`; rejects a different active document or changed canvas)"#,
+            params: r#"{"target":json (the unmodified ai.capture target, or the `target` a previous grown placement returned),"data":text (base64 PNG/JPEG/WebP, or an animated GIF/WebP),"name":text?,"fit":"exact"|"grow"?,"grid":{"columns":1..16,"rows":1..16,"count":u32?}? (a still image laid out as a flipbook sheet: cut into its first `count` cells, read left to right then top to bottom)} (new pixel layers at captured bounds and coverage: one for a still image, one per frame for an animation, the first shown; results up to 67 MP (8K) and 30000 px per side; a result with fewer pixels than the rectangle is enlarged to fill it; "grow" first enlarges the whole document (Image Size, Bicubic Smoother, at most 30000 px per side and 100 MP) so a result with more pixels than the rectangle keeps them, and returns the new `target` and `grown`; when the document cannot grow the result is fitted as with "exact" and `growSkipped` says why; rejects a different active document or changed canvas)"#,
             enabled: has_doc,
             run: apply,
             journal: true,
@@ -622,7 +855,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Open Generated Image",
             menu: &[],
             shortcut: None,
-            params: r#"{"data":text (base64 PNG/JPEG/WebP, or an animated GIF/WebP),"name":text?,"width":u32?,"height":u32?,"frames":"layers"|"sheet"?,"columns":1..256?,"grid":{"columns":1..16,"rows":1..16,"count":u32?}? (a still image laid out as a flipbook sheet: cut into its first `count` cells first)} (new independent sRGB document; width/height size each frame, provide both or neither; an animation opens one layer per frame (the first shown) or, with "sheet", one flipbook layer with the frames in a grid, `columns` or the smallest square)"#,
+            params: r#"{"data":text (base64 PNG/JPEG/WebP, or an animated GIF/WebP),"name":text?,"width":u32?,"height":u32?,"frames":"layers"|"sheet"?,"columns":1..256?,"grid":{"columns":1..16,"rows":1..16,"count":u32?}? (a still image laid out as a flipbook sheet: cut into its first `count` cells first)} (new independent sRGB document of up to 100 MP and 30000 px per side; width/height size each frame, provide both or neither; an animation opens one layer per frame (the first shown) or, with "sheet", one flipbook layer with the frames in a grid, `columns` or the smallest square)"#,
             enabled: crate::commands::always,
             run: open,
             journal: false,
