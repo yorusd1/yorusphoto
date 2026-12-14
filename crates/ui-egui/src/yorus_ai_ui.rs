@@ -317,6 +317,8 @@ struct CapturedInput {
     /// The reference's pixel size: the selection's own, or smaller for a big selection (the
     /// result still fills the whole selection).
     input_size: [u32; 2],
+    /// The same area with the guide marks shown, when the reference leaves them out.
+    guide: Option<Vec<u8>>,
     placement: Placement,
 }
 
@@ -340,6 +342,9 @@ pub struct Runtime {
     last_interaction: String,
     /// What Google's model said with its last result, with its sources. Runtime only.
     notes: String,
+    /// Remix's guide marks: the document and the layer whose marks show where an edit goes.
+    /// Runtime only, since layer ids mean nothing in another session.
+    guide: Option<(u64, u64)>,
 }
 
 impl Runtime {
@@ -349,7 +354,7 @@ impl Runtime {
     pub fn inspect(&self) -> Value {
         json!({"busy":self.busy(),"keys":self.keys,"keysLoaded":self.keys_loaded,
             "referenceCount":self.references.len(),"retainedResults":self.pending.len(),
-            "canContinue":!self.last_interaction.is_empty(),"notes":self.notes})
+            "canContinue":!self.last_interaction.is_empty(),"notes":self.notes,"guide":self.guide.map(|(_, layer)| layer)})
     }
 }
 
@@ -392,7 +397,7 @@ fn disabled_reason(app: &PhotocraftApp, operation: &str) -> Option<String> {
 /// Enablement describes the current panel defaults; parameters may choose another model or
 /// a fresh canvas. Credentials are deliberately absent from both metadata and parameters.
 pub fn command_specs(app: &PhotocraftApp) -> Vec<Value> {
-    let remix = r#"{"model":"nano-banana-3"|"google-nano-banana-2.1"|"google-nano-banana-2"|"google-nano-banana-pro"|"nano-banana-2.1"|"ideogram-4-5-precise-edit"|"flux-3"|"seedream-5.5"?,"prompt":string?,"mode":"selection"|"canvas"?,"ratio":"auto"|"1:1"|"16:9"|"21:9"|"3:2"|"4:3"|"5:4"|"4:5"|"3:4"|"9:16"|"2:3"|"4:1"|"1:4"|"8:1"|"1:8"? (model-dependent: the last four on Google's Nano Banana 3/2.1/2 only),"resolution":string? (Nano Banana 3:1K|2K|4K|8K; other Nano Banana:1K|2K|4K; Seedream:1K|1.5K|2K; FLUX:768sq|1k|1.5k|2k|4k),"quality":"low"|"medium"|"high"|"very_low"? (Ideogram),"background":"opaque"|"transparent"|"auto"? (Seedream 5.5 on BytePlus and Nano Banana 3: transparent returns a PNG with alpha),"width":1..30000?,"height":1..30000?,"fit":"grow"|"exact"? (selection mode, the panel's Grow canvas to fit: enlarge the whole canvas when the result has more pixels than the area, or resample the result into it; a smaller result is always enlarged to fill the area),"thinking":"minimal"|"medium"|"high"? (Google),"search":"off"|"web"|"web_image"? (Google Search grounding),"png":bool? (Google lossless output),"hardMask":bool? (Nano Banana 3, selection mode: only the selected pixels may change; the surroundings are sent for context),"output":"image"|"animation"|"svg"? (Google: animation draws a flipbook sheet cut into frame layers and opens the Animation Preview; svg is Nano Banana 3's layered SVG, opened as editable shape layers),"frames":4|9|16? (animation),"videoUrl":string? (Google: a public YouTube link to use as input),"keep":bool? (Google keeps the request for follow-up edits),"continue":bool? (continue the last kept Google result)} Uses current prompt/options and additional reference images from the panel when omitted. Google models run at Google AI Studio with a Google key (up to 14 input images); Seedream 5.5 runs on BytePlus ModelArk (with only a Replicate key it falls back to Seedream 5.0 Pro, which Replicate hosts); the rest at Replicate. Seedream prompts <=4000 characters; others <=64KiB. Selected-area mode captures visible merged pixels (areas up to 100 MP; big areas send a reduced reference), original geometry and exact coverage before starting, then adds a separate layer there. Canvas mode uses only the prompt/additional references and opens an independent canvas at width/height (<=100000000 pixels). Ideogram requires selection mode and sends the selection's black-edit/white-preserve mask. Provider key must already be configured; requests bill that API account. Returns immediately; poll ui.inspect.yorusAi.busy and ui.inspect.yorusAiSettings.status and use yorusai.cancel to stop."#;
+    let remix = r#"{"model":"nano-banana-3"|"google-nano-banana-2.1"|"google-nano-banana-2"|"google-nano-banana-pro"|"nano-banana-2.1"|"ideogram-4-5-precise-edit"|"flux-3"|"seedream-5.5"?,"prompt":string?,"mode":"selection"|"canvas"?,"ratio":"auto"|"1:1"|"16:9"|"21:9"|"3:2"|"4:3"|"5:4"|"4:5"|"3:4"|"9:16"|"2:3"|"4:1"|"1:4"|"8:1"|"1:8"? (model-dependent: the last four on Google's Nano Banana 3/2.1/2 only),"resolution":string? (Nano Banana 3:1K|2K|4K|8K; other Nano Banana:1K|2K|4K; Seedream:1K|1.5K|2K; FLUX:768sq|1k|1.5k|2k|4k),"quality":"low"|"medium"|"high"|"very_low"? (Ideogram),"background":"opaque"|"transparent"|"auto"? (Seedream 5.5 on BytePlus and Nano Banana 3: transparent returns a PNG with alpha),"width":1..30000?,"height":1..30000?,"fit":"grow"|"exact"? (selection mode, the panel's Grow canvas to fit: enlarge the whole canvas when the result has more pixels than the area, or resample the result into it; a smaller result is always enlarged to fill the area),"thinking":"minimal"|"medium"|"high"? (Google),"search":"off"|"web"|"web_image"? (Google Search grounding),"png":bool? (Google lossless output),"hardMask":bool? (Nano Banana 3, selection mode: only the selected pixels may change; the surroundings are sent for context),"output":"image"|"animation"|"svg"? (Google: animation draws a flipbook sheet cut into frame layers and opens the Animation Preview; svg is Nano Banana 3's layered SVG, opened as editable shape layers),"frames":4|9|16? (animation),"videoUrl":string? (Google: a public YouTube link to use as input),"keep":bool? (Google keeps the request for follow-up edits),"continue":bool? (continue the last kept Google result),"guide":layer id|null? (selection mode, any model but Ideogram, image output: a layer of marks showing where the edit goes, kept until changed; the picture is captured without it, a second capture with the marks goes as the image after the picture (and the hard mask), and the prompt tells the model the marks only show where to edit; the layer must be visible and takes one of the 13 reference places)} Uses current prompt/options and additional reference images from the panel when omitted. Google models run at Google AI Studio with a Google key (up to 14 input images); Seedream 5.5 runs on BytePlus ModelArk (with only a Replicate key it falls back to Seedream 5.0 Pro, which Replicate hosts); the rest at Replicate. Seedream prompts <=4000 characters; others <=64KiB. Selected-area mode captures visible merged pixels (areas up to 100 MP; big areas send a reduced reference), original geometry and exact coverage before starting, then adds a separate layer there. Canvas mode uses only the prompt/additional references and opens an independent canvas at width/height (<=100000000 pixels). Ideogram requires selection mode and sends the selection's black-edit/white-preserve mask. Provider key must already be configured; requests bill that API account. Returns immediately; poll ui.inspect.yorusAi.busy and ui.inspect.yorusAiSettings.status and use yorusai.cancel to stop."#;
     let upscale = r#"{"engine":"crystal"|"nano-banana-3"?,"scaleFactor":2..8? (Crystal),"size":"2K"|"4K"|"8K"? (Nano Banana 3; 8K from a small area goes through 2K first, two billed pictures),"mode":"selection"|"canvas"?} Crystal Upscale via Replicate, or Nano Banana 3's upscaler via Google AI Studio. Requires a nonempty selection and that provider's saved key. Captures the original visible merged rectangle and selection coverage. Selection mode adds a separate layer at the same position/size (growing the canvas when Grow canvas to fit is on); explicit canvas mode opens a fresh canvas at the upscaled size. Output must fit an 8K picture (67108864 pixels). Returns immediately; poll ui.inspect.yorusAi.busy and ui.inspect.yorusAiSettings.status. Provider bills the configured API account."#;
     let layers = r#"{"engine":"seedream"|"nano-banana-3"?,"prompt":string? (optional instructions, <=4000 characters for Seedream),"resolution":string? (Seedream:1K|1.5K|2K; Nano Banana 3:1K|2K|4K),"maxLayers":2..100? (Seedream: images returned at most, base included; each is billed),"textLayers":bool? (Seedream: read text layers' text and name them by it),"layers":2..8? (Nano Banana 3: layers, background included),"names":string? (Nano Banana 3: what each layer after the background holds, one per line)} Layer Separation with Seedream 5.5 via BytePlus ModelArk, or Nano Banana 3 via Google AI Studio (an inpainted background plus full-canvas transparent layers). Requires an open image and that provider's key. Uses the selected area and original selection coverage when present, otherwise the whole visible canvas. Adds separate layers inside that saved original frame in z-order. Does not change source layers or a newer selection; closed/resized source retains results for explicit recovery. Returns immediately; poll ui.inspect.yorusAi.busy and ui.inspect.yorusAiSettings.status. Provider bills the configured API account."#;
     let extract = r#"{"kind":"objects"|"depth"|"normals"|"segmentation"?,"objects":string? (objects to cut out or segment, one per line, at most 10; each cutout is one billed picture),"centered":bool? (cutouts centred on their own new canvases instead of in place),"grayDepth":bool? (also a grayscale depth layer, near light and far dark),"resolution":"1K"|"2K"|"4K"?} Nano Banana 3 via Google AI Studio: transparent object cutouts, a metric rainbow depth map, camera-space surface normals or instance segmentation, added as layers registered to the selected area, or to the visible canvas without a selection. Requires a Google key. Returns immediately; poll ui.inspect.yorusAi.busy and ui.inspect.yorusAiSettings.status."#;
@@ -406,7 +411,7 @@ pub fn command_specs(app: &PhotocraftApp) -> Vec<Value> {
         ("yorusai.upscale", "Upscale with YorusAi", Some("upscale"), upscale.into()),
         ("yorusai.layers", "Separate layers with YorusAi", Some("layers"), layers.into()),
         ("yorusai.extract", "Extract with Nano Banana 3", Some("extract"), extract.into()),
-        ("yorusai.inspect", "Inspect YorusAi settings", None, "{} -> {settings,runtime:{busy,keys:{replicate,byteplus,google},keysLoaded,referenceCount,retainedResults,canContinue,notes}}. Only key presence is returned; key values and image bytes are never exposed.".into()),
+        ("yorusai.inspect", "Inspect YorusAi settings", None, "{} -> {settings,runtime:{busy,keys:{replicate,byteplus,google},keysLoaded,referenceCount,retainedResults,canContinue,notes,guide}}. Only key presence is returned; key values and image bytes are never exposed.".into()),
         ("yorusai.cancel", "Stop YorusAi operation", None, "{} -> {stopping:bool}. Requests cancellation of the current Direct provider operation; late image results are not placed. Idempotent when idle.".into()),
     ].into_iter().map(|(id, label, operation, params)| {
         let reason = operation.and_then(|operation| disabled_reason(app, operation));
@@ -581,7 +586,82 @@ fn sheet(s: &State, operation: &str) -> Option<[u32; 3]> {
     (operation == "remix" && is_google(&s.model) && s.google_output == "animation").then_some([columns, columns, s.animation_frames])
 }
 
-fn capture(app: &mut PhotocraftApp, operation: &str) -> Result<CapturedInput, String> {
+/// Whether a remix with these choices can send guide marks: a selected-area edit drawn as one
+/// picture by a model that reads its input images in order (Ideogram's are style references).
+fn guide_possible(s: &State) -> bool {
+    !s.new_canvas && s.model != "ideogram-4-5-precise-edit" && (!is_google(&s.model) || s.google_output == "image")
+}
+
+/// The layer of guide marks a remix of the active document sends: the one chosen for this
+/// document, while it exists and the panel's choices can use it.
+fn guide_layer(app: &PhotocraftApp) -> Option<photocraft_doc::LayerId> {
+    let (document, layer) = app.yorus_ai_runtime.guide?;
+    let active = app.session.active()?;
+    let id = photocraft_doc::LayerId(layer);
+    (active.doc.id.0 == document && active.doc.layer(id).is_some() && guide_possible(&app.ui.yorus_ai)).then_some(id)
+}
+
+/// The guide's place among the images a model reads: after the picture, and after the mask of
+/// Nano Banana 3's hard-mask edit. The panel's other references follow it.
+fn guide_position(s: &State) -> usize {
+    if s.model == NB3 && s.google_mask { 3 } else { 2 }
+}
+
+/// The prompt of a guided edit: image 1 is the picture to edit and image `position` the same
+/// picture with the user's marks over it, which show where `prompt` applies.
+fn guided_prompt(prompt: &str, position: usize) -> String {
+    format!(
+        "Image 1 is the picture to edit. Image {position} is the same picture with the user's guide marks drawn over it. \
+         The marks only show where the edit goes and are not part of the picture.\n\
+         Make this edit to image 1 at each marked place, following each mark's position, size and direction and the \
+         picture's perspective, scale and lighting: {}\n\
+         Return image 1 with the edit made. Leave no trace of the marks and keep everything else as it is.",
+        prompt.trim()
+    )
+}
+
+/// The document's layers top to bottom, as the Layers panel lists them, nested ones indented.
+fn layer_choices(layers: &[photocraft_doc::Layer], depth: usize, out: &mut Vec<(Option<u64>, String)>) {
+    for layer in layers.iter().rev() {
+        out.push((Some(layer.id.0), format!("{}{}", "    ".repeat(depth), layer.name)));
+        if let Some(children) = layer.children().filter(|_| depth < 32) {
+            layer_choices(children, depth + 1, out);
+        }
+    }
+}
+
+/// Remix's guide marks: the layer of marks that show where the edit goes. The model gets the
+/// picture without that layer and a copy with it, so the marks never become part of the result.
+fn guide_ui(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    if !guide_possible(&app.ui.yorus_ai) {
+        return;
+    }
+    let Some(active) = app.session.active() else { return };
+    let document = active.doc.id.0;
+    let mut choices = vec![(None, "None".to_owned())];
+    layer_choices(&active.doc.layers, 0, &mut choices);
+    let options: Vec<(Option<u64>, &str)> = choices.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    let mut chosen = guide_layer(app).map(|id| id.0);
+    ui.label("Guide marks");
+    let width = ui.available_width();
+    let changed = ui
+        .scope(|ui| {
+            // A long layer name is cut short instead of widening the panel.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            crate::widgets::dropdown_literal(ui, "yorus-guide", "Guide marks", &mut chosen, &options, width)
+        })
+        .inner;
+    if changed {
+        app.yorus_ai_runtime.guide = chosen.map(|layer| (document, layer));
+    }
+    ui.small(if chosen.is_some() {
+        "The model gets the selection without this layer, plus a copy with your marks showing where the edit goes."
+    } else {
+        "Drew where things should go? Choose the layer with your marks."
+    });
+}
+
+fn capture(app: &mut PhotocraftApp, operation: &str, guide: Option<photocraft_doc::LayerId>) -> Result<CapturedInput, String> {
     let s = &app.ui.yorus_ai;
     let grid = sheet(s, operation);
     if operation == "remix" && fresh_canvas(s) {
@@ -591,6 +671,7 @@ fn capture(app: &mut PhotocraftApp, operation: &str) -> Result<CapturedInput, St
             reference: None,
             mask: None,
             input_size: size,
+            guide: None,
             placement: Placement { target: None, size: Some(size), operation: operation.into(), grid },
         });
     }
@@ -601,7 +682,13 @@ fn capture(app: &mut PhotocraftApp, operation: &str) -> Result<CapturedInput, St
     let ideogram = operation == "remix" && s.model == "ideogram-4-5-precise-edit";
     let hard_mask = operation == "remix" && s.model == NB3 && s.google_mask && s.google_output == "image";
     // A hard mask keeps the edit to the selection, so the model may see its surroundings.
-    let value = app.run("ai.capture", if hard_mask { json!({"margin": MASK_MARGIN}) } else { json!({}) })?;
+    let area = if hard_mask { json!({"margin": MASK_MARGIN}) } else { json!({}) };
+    // With guide marks the picture goes without their layer, and a second capture shows them.
+    let mut params = area.clone();
+    if let Some(layer) = guide {
+        params["hide"] = json!([layer.0]);
+    }
+    let value = app.run("ai.capture", params)?;
     let target = value.get("target").cloned().ok_or("Image capture returned no destination.")?;
     let number = |key: &str| value.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
     let width = number("width").ok_or("Image capture returned no width.")?;
@@ -611,6 +698,13 @@ fn capture(app: &mut PhotocraftApp, operation: &str) -> Result<CapturedInput, St
     let reference =
         STANDARD.decode(value.get("reference").and_then(Value::as_str).ok_or("Image capture returned no reference.")?).map_err(|e| e.to_string())?;
     let mask = if ideogram || hard_mask { selection_mask(&target, [width, height], input_size, ideogram)? } else { None };
+    let guide = match guide {
+        Some(_) => {
+            let marked = app.run("ai.capture", area)?;
+            Some(STANDARD.decode(marked.get("reference").and_then(Value::as_str).ok_or("Image capture returned no guide.")?).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
     let s = &app.ui.yorus_ai;
     let new_upscale = operation == "upscale" && s.upscale_new_canvas;
     let size = match (new_upscale, s.upscale_engine == NB3) {
@@ -632,6 +726,7 @@ fn capture(app: &mut PhotocraftApp, operation: &str) -> Result<CapturedInput, St
         reference: Some(reference),
         mask,
         input_size,
+        guide,
         placement: Placement { target: (!new_upscale).then_some(target), size, operation: operation.into(), grid },
     })
 }
@@ -729,10 +824,20 @@ fn start(app: &mut PhotocraftApp, operation: &str) -> Result<Value, String> {
     if operation == "remix" && prompt.trim().is_empty() {
         return Err("Enter a prompt first.".into());
     }
+    let guide = if operation == "remix" { guide_layer(app) } else { None };
+    if let Some(layer) = guide {
+        if app.session.active().and_then(|active| active.doc.layer(layer)).is_some_and(|layer| !layer.visible) {
+            return Err("Show the guide marks layer first: hidden marks can't guide the edit.".into());
+        }
+        if app.yorus_ai_runtime.references.len() >= MAX_REFS {
+            return Err(format!("The guide marks take one of the {MAX_REFS} reference places; remove a reference image first."));
+        }
+    }
+    let prompt = if guide.is_some() { guided_prompt(&prompt, guide_position(s)) } else { prompt };
     if prompt.len() > 64 << 10 || ((model == "seedream-5.5") && prompt.chars().count() > 4000) {
         return Err("This model accepts prompts up to 4,000 characters (64 KiB maximum).".into());
     }
-    let captured = capture(app, operation)?;
+    let captured = capture(app, operation, guide)?;
     let request = request_for(app, operation, model, prompt, &captured);
     // A new result replaces the model's notes about the last one.
     app.yorus_ai_runtime.notes.clear();
@@ -759,7 +864,12 @@ fn request_for(app: &PhotocraftApp, operation: &str, model: String, prompt: Stri
         scale_factor: s.scale_factor,
         reference: captured.reference.clone(),
         mask: captured.mask.clone(),
-        references: if operation == "remix" { app.yorus_ai_runtime.references.iter().map(|r| r.bytes.clone()).collect() } else { Vec::new() },
+        // The guide marks go first, so a model reads them right after the picture.
+        references: if operation == "remix" {
+            captured.guide.iter().cloned().chain(app.yorus_ai_runtime.references.iter().map(|r| r.bytes.clone())).collect()
+        } else {
+            Vec::new()
+        },
         input_size: captured.input_size,
         background,
         max_layers: s.layer_max,
@@ -1253,9 +1363,26 @@ fn configure(app: &mut PhotocraftApp, params: &Value, operation: &str) -> Result
         return Err("background must be opaque, transparent or auto.".into());
     }
     check_google(&state, operation)?;
+    let guide = match params.get("guide") {
+        None => app.yorus_ai_runtime.guide,
+        Some(_) if operation != "remix" => return Err("guide is a remix option.".into()),
+        Some(Value::Null) => None,
+        Some(value) => {
+            let layer = value.as_u64().ok_or("guide must be a layer id or null.")?;
+            let active = app.session.active().ok_or("Open an image first.")?;
+            if active.doc.layer(photocraft_doc::LayerId(layer)).is_none() {
+                return Err("guide must be the id of a layer in the active document.".into());
+            }
+            if !guide_possible(&state) {
+                return Err("Guide marks need a selected-area edit drawn as one picture, with a model other than Ideogram.".into());
+            }
+            Some((active.doc.id.0, layer))
+        }
+    };
     state.open = true;
     state.tab = operation.into();
     app.ui.yorus_ai = state;
+    app.yorus_ai_runtime.guide = guide;
     Ok(())
 }
 
@@ -1627,6 +1754,7 @@ pub fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
         app.ui.yorus_ai = state.clone();
         if operation == "remix" {
+            guide_ui(app, ui);
             reference_ui(app, ui);
             if state.model == "ideogram-4-5-precise-edit" {
                 ui.small("Ideogram uses up to 3 references with a selection mask, or 4 without one.");
@@ -2419,12 +2547,154 @@ mod tests {
         assert_eq!(app.ui.yorus_ai.status, "Provider keys updated.");
     }
 
+    /// A red picture with a layer of green marks above it at (9, 9)-(11, 15): inside the test
+    /// selection at (5, 7), so (4..6, 2..8) in a capture.
+    fn add_marks(app: &mut PhotocraftApp) -> photocraft_doc::LayerId {
+        app.session
+            .edit("Draw marks", |doc, active| {
+                let bounds = doc.bounds();
+                doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(bounds, &[1.0, 0.0, 0.0, 1.0]);
+                let mut marks = photocraft_doc::Layer::raster("Marks", doc.pixel_format());
+                marks.surface_mut().unwrap().fill_rect(Rect::new(9, 9, 11, 15), &[0.0, 1.0, 0.0, 1.0]);
+                Ok(doc.insert_above(*active, marks))
+            })
+            .unwrap()
+    }
+
+    /// Whether `bytes`' pixel at `[x, y]` is a green mark (true) or the red picture (false).
+    fn marked(bytes: &[u8], [x, y]: [u32; 2]) -> bool {
+        let image = decode_image(bytes).unwrap();
+        let (red, green) = (image.get(x, y, 0), image.get(x, y, 1));
+        assert!((red > 0.99 && green < 0.01) || (red < 0.01 && green > 0.99), "{red} {green}");
+        green > 0.99
+    }
+
+    #[test]
+    fn guide_marks_go_right_after_the_clean_picture_with_a_prompt_that_explains_them() {
+        let (sent, requests) = mpsc::channel();
+        let mut app = app(move |request, sender| {
+            sent.send(request).unwrap();
+            sender.send(DirectEvent::Completed(vec![result("Guided", 0)])).unwrap();
+        });
+        let marks = add_marks(&mut app);
+        app.ui.yorus_ai.model = NB3.into();
+        app.ui.yorus_ai.prompt = "  Plant a palm tree on each mark. ".into();
+        configure(&mut app, &json!({"guide": marks.0}), "remix").unwrap();
+        assert_eq!(app.yorus_ai_runtime.inspect()["guide"], json!(marks.0));
+        add_reference(&mut app, "Palm".into(), png([0, 0, 255, 255])).unwrap();
+        start(&mut app, "remix").unwrap();
+        let request = requests.recv().unwrap();
+        // The document's (10, 12), on the marks, is (5, 5) in a capture of the selection at (5, 7).
+        assert!(!marked(request.reference.as_ref().unwrap(), [5, 5]), "the picture to edit goes without the marks");
+        assert_eq!(request.references.len(), 2, "the guide, then the panel's own reference");
+        assert!(marked(&request.references[0], [5, 5]), "the guide shows them");
+        assert_eq!(decode_image(&request.references[1]).unwrap().dimensions(), (3, 2));
+        assert!(request.prompt.starts_with("Image 1 is the picture to edit. Image 2 is the same picture with the user's guide marks"), "{}", request.prompt);
+        assert!(request.prompt.contains("lighting: Plant a palm tree on each mark.\nReturn image 1"), "{}", request.prompt);
+        poll(&mut app, &egui::Context::default());
+        assert!(!app.ui.yorus_ai.error, "{}", app.ui.yorus_ai.status);
+        let doc = &app.session.active().unwrap().doc;
+        assert!(doc.layer(marks).is_some_and(|layer| layer.visible), "the marks layer is left as it was");
+        assert_eq!(doc.layers.len(), 3);
+        assert_eq!((doc.layers[1].id, doc.layers[2].name.as_str()), (marks, "Guided"), "the result goes above the marks it covers");
+        app.run("edit.undo", json!({})).unwrap();
+        // Without a guide nothing changes: the picture keeps the marks and the prompt is the user's.
+        configure(&mut app, &json!({"guide": null}), "remix").unwrap();
+        start(&mut app, "remix").unwrap();
+        let plain = requests.recv().unwrap();
+        assert!(marked(plain.reference.as_ref().unwrap(), [5, 5]));
+        assert_eq!((plain.references.len(), plain.prompt.as_str()), (1, "  Plant a palm tree on each mark. "));
+    }
+
+    #[test]
+    fn a_hard_mask_edit_names_the_guide_after_the_mask_and_hidden_marks_are_refused() {
+        let (sent, requests) = mpsc::channel();
+        let mut app = app(move |request, sender| {
+            sent.send(request).unwrap();
+            sender.send(DirectEvent::Completed(vec![result("Guided", 0)])).unwrap();
+        });
+        let marks = add_marks(&mut app);
+        configure(&mut app, &json!({"model": NB3, "hardMask": true, "guide": marks.0}), "remix").unwrap();
+        start(&mut app, "remix").unwrap();
+        let request = requests.recv().unwrap();
+        assert!(request.mask.is_some() && request.google.hard_mask);
+        assert!(request.prompt.starts_with("Image 1 is the picture to edit. Image 3 is"), "{}", request.prompt);
+        // The hard mask's margin widens the capture by a quarter on each side, to (2, 4): the
+        // document's (10, 12) is (8, 8) there.
+        assert!(!marked(request.reference.as_ref().unwrap(), [8, 8]) && marked(&request.references[0], [8, 8]));
+        poll(&mut app, &egui::Context::default());
+        app.session
+            .edit("Hide marks", |doc, _| {
+                doc.layer_mut(marks).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
+        assert!(start(&mut app, "remix").unwrap_err().contains("Show the guide marks layer"));
+        assert!(requests.try_recv().is_err(), "nothing was sent");
+    }
+
+    #[test]
+    fn the_guide_choice_is_checked_cleared_and_dropped_with_its_layer() {
+        let mut app = ready_app();
+        let marks = add_marks(&mut app);
+        for (params, operation) in [
+            (json!({"guide": 999_999}), "remix"),
+            (json!({"guide": "Marks"}), "remix"),
+            (json!({"guide": marks.0, "mode": "canvas"}), "remix"),
+            (json!({"guide": marks.0, "model": "ideogram-4-5-precise-edit"}), "remix"),
+            (json!({"guide": marks.0, "model": NB3, "output": "animation"}), "remix"),
+            (json!({"guide": marks.0}), "upscale"),
+        ] {
+            let settings = app.ui.yorus_ai.clone();
+            assert!(configure(&mut app, &params, operation).is_err(), "{params}");
+            assert_eq!((app.yorus_ai_runtime.guide, &app.ui.yorus_ai), (None, &settings), "a refused call changes nothing: {params}");
+        }
+        configure(&mut app, &json!({"guide": marks.0}), "remix").unwrap();
+        assert_eq!(guide_layer(&app), Some(marks));
+        configure(&mut app, &json!({"prompt": "Other words"}), "remix").unwrap();
+        assert_eq!(guide_layer(&app), Some(marks), "kept until changed");
+        app.ui.yorus_ai.new_canvas = true;
+        assert_eq!(guide_layer(&app), None, "a new canvas has no picture to mark");
+        app.ui.yorus_ai.new_canvas = false;
+        for index in 0..MAX_REFS {
+            add_reference(&mut app, format!("Reference {index}"), png([0, 0, 255, 255])).unwrap();
+        }
+        assert!(start(&mut app, "remix").unwrap_err().contains("reference places"));
+        app.yorus_ai_runtime.references.clear();
+        app.session
+            .edit("Delete marks", |doc, _| {
+                doc.layers.retain(|layer| layer.id != marks);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(guide_layer(&app), None, "a deleted layer guides nothing");
+        app.run("file.new", json!({"width": 40, "height": 30})).unwrap();
+        let other = add_marks(&mut app);
+        app.yorus_ai_runtime.guide = Some((app.session.active().unwrap().doc.id.0.wrapping_add(1), other.0));
+        assert_eq!(guide_layer(&app), None, "a choice made for another document");
+    }
+
     #[test]
     fn narrow_native_panel_renders_each_tool_and_key_controls_without_overflow() {
         for theme in [crate::theme::ThemeKind::StudioLight, crate::theme::ThemeKind::Studio] {
-            for tab in ["remix", "google", "upscale", "layers", "extract", "keys"] {
+            for tab in ["remix", "google", "guide", "upscale", "layers", "extract", "keys"] {
                 let mut app = app(|_, _| panic!("rendering must not start a provider request"));
-                app.ui.yorus_ai.tab = if tab == "google" { "remix".into() } else { tab.into() };
+                app.ui.yorus_ai.tab = if ["google", "guide"].contains(&tab) { "remix".into() } else { tab.into() };
+                if tab == "guide" {
+                    // A chosen guide layer with a long name, nested in a group.
+                    let marks = add_marks(&mut app);
+                    app.session
+                        .edit("Group marks", |doc, _| {
+                            let layer = doc.layer_mut(marks).unwrap();
+                            layer.name = "Marks for the palm trees along the lagoon and the beach, drawn in bright green".into();
+                            let index = doc.layers.iter().position(|layer| layer.id == marks).unwrap();
+                            let inner = doc.layers.remove(index);
+                            doc.layers.push(photocraft_doc::Layer::group("Guides", vec![inner]));
+                            Ok(())
+                        })
+                        .unwrap();
+                    configure(&mut app, &json!({"guide": marks.0}), "remix").unwrap();
+                }
                 if tab == "google" {
                     // Every Google control at once: an animation, the hard mask and model notes.
                     app.ui.yorus_ai.model = NB3.into();

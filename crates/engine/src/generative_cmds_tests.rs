@@ -529,6 +529,56 @@ fn a_margin_shows_the_surroundings_but_the_placement_keeps_to_the_selection() {
 }
 
 #[test]
+fn hide_leaves_guide_marks_out_of_the_capture_without_changing_the_document() {
+    let mut session = scene("rgb", 8);
+    let marks = session
+        .edit("marks", |doc, active| {
+            let bounds = doc.bounds();
+            doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(bounds, &[1.0, 0.0, 0.0, 1.0]);
+            let mut guide = Layer::raster("Marks", doc.pixel_format());
+            guide.surface_mut().unwrap().fill_rect(Rect::new(12, 10, 14, 14), &[0.0, 1.0, 0.0, 1.0]);
+            Ok(doc.insert_above(*active, guide))
+        })
+        .unwrap();
+    session.execute("select.rect", json!({"x": 8, "y": 6, "width": 12, "height": 10})).unwrap();
+    let before = session.active().unwrap().doc.clone();
+    let steps = session.active().unwrap().history.past_len();
+    // Whether the captured pixel on the marks is green (true) or the red picture (false).
+    let green = |result: &Value| {
+        let image = decoded_image(result["reference"].as_str().unwrap(), CAPTURE, false).unwrap();
+        let (red, green) = (image.get(5, 5, 0), image.get(5, 5, 1));
+        assert!((red > 0.99 && green < 0.01) || (red < 0.01 && green > 0.99), "{red} {green}");
+        green > 0.99
+    };
+    let marked = session.execute(CAPTURE, json!({})).unwrap();
+    assert!(green(&marked), "a plain capture shows the marks");
+    let clean = session.execute(CAPTURE, json!({"hide": [marks.0]})).unwrap();
+    assert!(!green(&clean), "the marks layer is left out: the red picture shows through");
+    assert_eq!((&clean["target"]["rect"], &clean["target"]["coverage"]), (&marked["target"]["rect"], &marked["target"]["coverage"]));
+    let active = session.active().unwrap().active_layer.unwrap();
+    assert_eq!(marked["target"]["anchorLayer"], json!(active.0));
+    assert_eq!(clean["target"]["anchorLayer"], json!(marks.0), "the result goes above the marks it covers");
+    assert!(session.active().unwrap().doc.layer(marks).unwrap().visible, "the layer stays visible in the document");
+    assert_eq!(session.active().unwrap().history.past_len(), steps);
+    assert!(Arc::ptr_eq(&session.active().unwrap().doc, &before), "a capture never edits the document");
+    assert_eq!(session.execute(CAPTURE, json!({"hide": [], "margin": 0})).unwrap()["reference"], marked["reference"]);
+    assert_eq!(session.execute(CAPTURE, json!({"hide": null})).unwrap()["reference"], marked["reference"]);
+    // A layer above the marks stays the anchor when it is the active one.
+    let top = session
+        .edit("top", |doc, active| {
+            let id = doc.insert_above(Some(marks), Layer::raster("Top", doc.pixel_format()));
+            *active = Some(id);
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(session.execute(CAPTURE, json!({"hide": [marks.0]})).unwrap()["target"]["anchorLayer"], json!(top.0));
+    let too_many = json!({"hide": vec![marks.0; MAX_HIDDEN + 1]});
+    for params in [json!({"hide": [999_999]}), json!({"hide": ["Marks"]}), json!({"hide": marks.0}), json!({"hide": [-1]}), too_many] {
+        assert!(session.execute(CAPTURE, params.clone()).is_err(), "{params}");
+    }
+}
+
+#[test]
 fn results_up_to_8k_and_areas_up_to_100_mp_are_accepted() {
     assert!(checked_result(APPLY, 8_192, 8_192).is_ok());
     assert!(checked_result(APPLY, 22_528, 2_816).is_ok(), "8K at 8:1");

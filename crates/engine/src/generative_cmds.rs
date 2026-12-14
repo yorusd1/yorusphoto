@@ -13,6 +13,7 @@ use photocraft_geom::{Rect, Size};
 use photocraft_raster::Surface;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
@@ -380,6 +381,52 @@ fn resample_coverage(values: &[f32], from: (u32, u32), to: (u32, u32)) -> Vec<f3
 
 /// How far `margin` may widen a capture around the selection: four times its size on each side.
 const MAX_MARGIN: f64 = 4.0;
+/// The most layers one capture may leave out with `hide`.
+const MAX_HIDDEN: usize = 64;
+
+/// The layers a capture's `hide` leaves out of the picture (ids of layers in `doc`): a layer of
+/// guide marks, say, so the model gets the picture without them and a second capture with them.
+fn hidden_layers(doc: &Document, p: &Value) -> Result<Vec<LayerId>> {
+    let ids = match p.get("hide") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .filter(|ids| ids.len() <= MAX_HIDDEN)
+            .ok_or_else(|| bad(CAPTURE, format!("`hide` must be an array of at most {MAX_HIDDEN} layer ids")))?,
+    };
+    ids.iter()
+        .map(|id| {
+            let id = id.as_u64().map(LayerId).ok_or_else(|| bad(CAPTURE, "`hide` holds layer ids"))?;
+            doc.layer(id).map(|_| id).ok_or_else(|| bad(CAPTURE, format!("no layer {} to hide", id.0)))
+        })
+        .collect()
+}
+
+/// Where a placement goes: above the active layer, or above the highest of the `hidden` layers
+/// when that lies higher, so a result covers the guide marks its capture left out.
+fn anchor(doc: &Document, active: Option<LayerId>, hidden: &[LayerId]) -> Option<LayerId> {
+    let active = active?;
+    if hidden.is_empty() {
+        return Some(active);
+    }
+    let order: Vec<LayerId> = doc.walk().into_iter().map(|(_, _, layer)| layer.id).collect();
+    let position = |id: &LayerId| order.iter().position(|layer| layer == id);
+    hidden.iter().chain(std::iter::once(&active)).max_by_key(|id| position(id)).copied()
+}
+
+/// `doc` as a capture shows it: itself, or a copy (sharing its pixels) with `hidden` turned off.
+fn without_layers<'a>(doc: &'a Document, hidden: &[LayerId]) -> Cow<'a, Document> {
+    if hidden.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let mut shown = doc.clone();
+    for id in hidden {
+        if let Some(layer) = shown.layer_mut(*id) {
+            layer.visible = false;
+        }
+    }
+    Cow::Owned(shown)
+}
 
 /// What a capture's reference keeps to (tests use small ones).
 #[derive(Clone, Copy, Debug)]
@@ -408,8 +455,8 @@ fn reference_size(width: u32, height: u32, budget: ReferenceBudget) -> (u32, u32
 /// target changes only the selected pixels while the model sees what surrounds them.
 fn capture_area(doc: &Document, p: &Value) -> Result<Rect> {
     let fields = p.as_object().ok_or_else(|| bad(CAPTURE, "capture accepts an object"))?;
-    if let Some(key) = fields.keys().find(|key| key.as_str() != "margin") {
-        return Err(bad(CAPTURE, format!("unknown capture field `{key}`; only `margin` is accepted")));
+    if let Some(key) = fields.keys().find(|key| !["margin", "hide"].contains(&key.as_str())) {
+        return Err(bad(CAPTURE, format!("unknown capture field `{key}`; only `margin` and `hide` are accepted")));
     }
     let margin = match fields.get("margin") {
         None | Some(Value::Null) => 0.0,
@@ -487,12 +534,14 @@ fn capture_within(s: &mut Session, p: &Value, budget: ReferenceBudget) -> Result
     }
     let area = capture_area(doc, p)?;
     let count = checked_area(CAPTURE, area.width(), area.height())?;
+    let hidden = hidden_layers(doc, p)?;
+    let shown = without_layers(doc, &hidden);
     crate::allocation::checkpoint("capturing the generation reference")?;
     let profile = crate::color_cmds::composite_profile(doc);
     let transform = Transform::new(&profile, Builtin::Srgb.profile(), Intent::RelativeColorimetric, true)
         .map_err(|e| bad(CAPTURE, format!("cannot convert reference to sRGB: {e}")))?;
     let mut size = reference_size(area.width(), area.height(), budget);
-    let mut bytes = reference_png(doc, area, size, &transform)?;
+    let mut bytes = reference_png(&shown, area, size, &transform)?;
     // PNG bytes grow about with the pixel count, so one smaller try is nearly always enough.
     for _ in 0..8 {
         if bytes.len() <= budget.bytes {
@@ -504,13 +553,13 @@ fn capture_within(s: &mut Session, p: &Value, budget: ReferenceBudget) -> Result
             break;
         }
         size = smaller;
-        bytes = reference_png(doc, area, size, &transform)?;
+        bytes = reference_png(&shown, area, size, &transform)?;
     }
     if bytes.len() > budget.bytes {
         return Err(bad(CAPTURE, format!("the generation reference cannot be made smaller than {} MiB", budget.bytes >> 20)));
     }
     let reference = STANDARD.encode(&bytes);
-    drop(bytes);
+    drop((bytes, shown));
     let coverage = match &doc.selection {
         Some(mask) => Some(coverage_png(mask, area, count)?),
         None => None,
@@ -518,7 +567,7 @@ fn capture_within(s: &mut Session, p: &Value, budget: ReferenceBudget) -> Result
     let target = Target {
         document: doc.id.0,
         canvas: [doc.size.width, doc.size.height],
-        anchor_layer: st.active_layer.map(|layer| layer.0),
+        anchor_layer: anchor(doc, st.active_layer, &hidden).map(|layer| layer.0),
         rect: [area.x0, area.y0, area.x1, area.y1],
         coverage,
     };
@@ -835,7 +884,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Capture Generation Reference",
             menu: &[],
             shortcut: None,
-            params: r#"{"margin":0..4?} (capture the visible merged selection bounds, or the canvas, as sRGB PNG; `margin` widens the area by that fraction of the bounds on each side so a model sees the surroundings, while the target's coverage keeps only the selection; areas up to 100 MP and 30000 px per side; the reference is area-averaged down to at most 16384 px per side, 16.7 MP and 30 MiB, so returns reference, target, width/height (the area placed into) and referenceWidth/referenceHeight; no document edit)"#,
+            params: r#"{"margin":0..4?,"hide":[layer id]?} (capture the visible merged selection bounds, or the canvas, as sRGB PNG; `margin` widens the area by that fraction of the bounds on each side so a model sees the surroundings, while the target's coverage keeps only the selection; `hide` leaves up to 64 layers out of the picture (a layer of guide marks, say) without changing the document, and anchors the target above the highest of them when it lies above the active layer, so a placement covers them; areas up to 100 MP and 30000 px per side; the reference is area-averaged down to at most 16384 px per side, 16.7 MP and 30 MiB, so returns reference, target, width/height (the area placed into) and referenceWidth/referenceHeight; no document edit)"#,
             enabled: has_doc,
             run: capture,
             journal: false,
